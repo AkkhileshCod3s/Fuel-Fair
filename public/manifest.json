@@ -1,0 +1,35 @@
+{
+  "name": "FuelFair Carpool Splitter",
+  "short_name": "FuelFair",
+  "description": "Daily carpool fuel logbook and cost splitter",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#16171A",
+  "theme_color": "#E8611C",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
