@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "tsx --test tests/calculations.test.ts tests/auth-groups.test.ts"
+    "test": "tsx --test tests/calculations.test.ts tests/auth-groups.test.ts tests/balances.test.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",

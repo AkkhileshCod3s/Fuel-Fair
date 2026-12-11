@@ -98,3 +98,13 @@ input, button, select, textarea {
   background: var(--border-strong);
   border-radius: 9999px;
 }
+
+.pb-mobile-nav {
+  padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 768px) {
+  .pb-mobile-nav {
+    padding-bottom: 3rem;
+  }
+}

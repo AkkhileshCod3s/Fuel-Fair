@@ -14,6 +14,23 @@ export function getTodayDateString(): string {
   return toDateString(new Date());
 }
 
+/**
+ * Returns the current calendar date (YYYY-MM-DD) in Asia/Kolkata (UTC+05:30),
+ * matching Postgres `(now() AT TIME ZONE 'Asia/Kolkata')::date`.
+ */
+export function getTodayInIST(now: Date = new Date()): string {
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(now.getTime() + istOffsetMs);
+  const year = istDate.getUTCFullYear();
+  const month = String(istDate.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(istDate.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function isTodayInIST(dateStr: string, now: Date = new Date()): boolean {
+  return dateStr === getTodayInIST(now);
+}
+
 export function isWeekday(): boolean {
   return true;
 }

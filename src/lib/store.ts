@@ -1,5 +1,14 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase, isSupabaseConfigured } from "./supabase";
-import { Member, DailyAttendance, DailyTotals } from "./types";
+import {
+  Member,
+  DailyAttendance,
+  DailyTotals,
+  Payment,
+  PaymentStatus,
+  GroupMemberEntry,
+  GroupRole,
+} from "./types";
 import { calculateDaySplit, DEFAULT_FUEL_COST } from "./calculations";
 import { getGroupStorageKey } from "./authUtils";
 
@@ -11,6 +20,48 @@ const LOCAL_STORAGE_TOTALS_BASE = "fuelfair_totals_v3";
 const LOCAL_STORAGE_FUEL_PARAMS_BASE = "fuelfair_fuel_params_v2";
 const LOCAL_STORAGE_DAILY_FUEL_BASE = "fuelfair_daily_fuel_v2";
 const LOCAL_STORAGE_WEEK_PAID_BASE = "fuelfair_week_paid_v2";
+const LOCAL_STORAGE_PAYMENTS_BASE = "fuelfair_payments_v1";
+
+function isPermissionOrValidationError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  if (error.code) return true;
+  const msg = (error.message || "").toLowerCase();
+  return (
+    msg.includes("row-level security") ||
+    msg.includes("permission") ||
+    msg.includes("violates") ||
+    msg.includes("not allowed") ||
+    msg.includes("authentication")
+  );
+}
+
+async function resolveProfileMap(
+  client: SupabaseClient,
+  userIds: (string | null | undefined)[]
+): Promise<Map<string, { full_name: string | null; avatar_url: string | null }>> {
+  const uniqueIds = Array.from(
+    new Set(userIds.filter((id): id is string => Boolean(id)))
+  );
+  const map = new Map<string, { full_name: string | null; avatar_url: string | null }>();
+  if (uniqueIds.length === 0) return map;
+
+  try {
+    const { data, error } = await client
+      .from("profiles")
+      .select("id, full_name, avatar_url")
+      .in("id", uniqueIds);
+    if (!error && data) {
+      for (const p of data as {
+        id: string;
+        full_name: string | null;
+        avatar_url: string | null;
+      }[]) {
+        map.set(p.id, { full_name: p.full_name, avatar_url: p.avatar_url });
+      }
+    }
+  } catch {}
+  return map;
+}
 
 export function getDailyFuelParams(
   groupId: string,
@@ -48,6 +99,18 @@ export function saveDailyFuelParams(
     const raw = localStorage.getItem(key);
     const map = raw ? JSON.parse(raw) : {};
     map[date] = params;
+    localStorage.setItem(key, JSON.stringify(map));
+  } catch {}
+}
+
+function removeDailyFuelParams(groupId: string, date: string): void {
+  if (typeof window === "undefined" || !groupId) return;
+  try {
+    const key = getGroupStorageKey(LOCAL_STORAGE_DAILY_FUEL_BASE, groupId);
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    delete map[date];
     localStorage.setItem(key, JSON.stringify(map));
   } catch {}
 }
@@ -142,7 +205,6 @@ export function getSavedFuelParams(groupId: string): {
   mileage_kmpl: number;
   petrol_price: number;
 } {
-  // Defaults are zero: an unentered value must never masquerade as 40/16/100.
   const ZEROS = { distance_km: 0, mileage_kmpl: 0, petrol_price: 0 };
   if (typeof window === "undefined" || !groupId) return ZEROS;
   const raw = localStorage.getItem(
@@ -246,6 +308,29 @@ function setLocalTotals(
   } catch {}
 }
 
+function getLocalPayments(groupId: string): Payment[] {
+  if (typeof window === "undefined" || !groupId) return [];
+  const raw = localStorage.getItem(
+    getGroupStorageKey(LOCAL_STORAGE_PAYMENTS_BASE, groupId)
+  );
+  if (!raw) return [];
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return [];
+  }
+}
+
+function setLocalPayments(groupId: string, payments: Payment[]): void {
+  if (typeof window === "undefined" || !groupId) return;
+  try {
+    localStorage.setItem(
+      getGroupStorageKey(LOCAL_STORAGE_PAYMENTS_BASE, groupId),
+      JSON.stringify(payments)
+    );
+  } catch {}
+}
+
 function broadcastLocalUpdate(groupId?: string) {
   if (typeof window !== "undefined") {
     try {
@@ -270,42 +355,104 @@ export async function fetchMembers(groupId: string): Promise<Member[]> {
         .order("created_at", { ascending: true });
       if (!error && data) {
         const list = data as Member[];
-        const userIds = Array.from(
-          new Set(
-            list
-              .map((m) => m.user_id)
-              .filter((id): id is string => Boolean(id))
-          )
+        const profileMap = await resolveProfileMap(
+          supabase,
+          list.map((m) => m.user_id)
         );
-
-        if (userIds.length > 0) {
-          try {
-            const { data: profilesData, error: profilesError } = await supabase
-              .from("profiles")
-              .select("id, full_name")
-              .in("id", userIds);
-            if (!profilesError && profilesData) {
-              const nameById = new Map<string, string | null>(
-                profilesData.map((p: { id: string; full_name: string | null }) => [
-                  p.id,
-                  p.full_name,
-                ])
-              );
-              for (const member of list) {
-                if (member.user_id) {
-                  member.linked_account_name = nameById.get(member.user_id) ?? null;
-                }
-              }
-            }
-          } catch {}
+        for (const member of list) {
+          if (member.user_id) {
+            member.linked_account_name =
+              profileMap.get(member.user_id)?.full_name ?? null;
+          }
         }
-
         setLocalMembers(groupId, list);
         return list;
       }
     } catch {}
   }
   return getLocalMembers(groupId);
+}
+
+export async function fetchGroupMembers(
+  groupId: string
+): Promise<GroupMemberEntry[]> {
+  if (!groupId) return [];
+  if (isSupabaseConfigured() && supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("group_members")
+        .select("group_id, user_id, role, joined_at")
+        .eq("group_id", groupId)
+        .order("joined_at", { ascending: true });
+      if (!error && data) {
+        const rows = data as GroupMemberEntry[];
+        const profileMap = await resolveProfileMap(
+          supabase,
+          rows.map((r) => r.user_id)
+        );
+        return rows.map((r) => ({
+          ...r,
+          role: r.role as GroupRole,
+          full_name: profileMap.get(r.user_id)?.full_name ?? null,
+          avatar_url: profileMap.get(r.user_id)?.avatar_url ?? null,
+        }));
+      }
+    } catch {}
+  }
+  return [];
+}
+
+export async function setGroupMemberRole(
+  groupId: string,
+  userId: string,
+  role: "admin" | "member"
+): Promise<void> {
+  if (!groupId || !userId) return;
+  if (!isSupabaseConfigured() || !supabase) {
+    throw new Error("Role management requires a Supabase connection.");
+  }
+  const { error } = await supabase.rpc("set_member_role", {
+    group_id: groupId,
+    user_id: userId,
+    role,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function removeGroupMember(
+  groupId: string,
+  userId: string
+): Promise<void> {
+  if (!groupId || !userId) return;
+  if (isSupabaseConfigured() && supabase) {
+    const { error } = await supabase.rpc("remove_group_member", {
+      group_id: groupId,
+      user_id: userId,
+    });
+    if (error) {
+      throw new Error(error.message);
+    }
+  }
+  const members = getLocalMembers(groupId).map((m) =>
+    m.user_id === userId ? { ...m, is_active: false } : m
+  );
+  setLocalMembers(groupId, members);
+  broadcastLocalUpdate(groupId);
+}
+
+export async function leaveGroupRpc(groupId: string): Promise<void> {
+  if (!groupId) return;
+  if (!isSupabaseConfigured() || !supabase) {
+    throw new Error("Cannot leave the local fallback group.");
+  }
+  const { error } = await supabase.rpc("leave_group", {
+    group_id: groupId,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
 }
 
 export async function fetchAttendanceForDate(
@@ -322,6 +469,15 @@ export async function fetchAttendanceForDate(
         .eq("date", date);
       if (!error && data) {
         const rows = data as DailyAttendance[];
+        const profileMap = await resolveProfileMap(
+          supabase,
+          rows.map((r) => r.updated_by)
+        );
+        for (const r of rows) {
+          if (r.updated_by) {
+            r.updated_by_name = profileMap.get(r.updated_by)?.full_name ?? null;
+          }
+        }
         const merged = getLocalAttendance(groupId).filter((a) => a.date !== date);
         merged.push(...rows);
         setLocalAttendance(groupId, merged);
@@ -361,6 +517,26 @@ export async function fetchAttendanceForRange(
   return all.filter((a) => a.date >= startDate && a.date <= endDate);
 }
 
+export async function fetchAllAttendance(
+  groupId: string
+): Promise<DailyAttendance[]> {
+  if (!groupId) return [];
+  if (isSupabaseConfigured() && supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("daily_attendance")
+        .select("*")
+        .eq("group_id", groupId);
+      if (!error && data) {
+        const rows = data as DailyAttendance[];
+        setLocalAttendance(groupId, rows);
+        return rows;
+      }
+    } catch {}
+  }
+  return getLocalAttendance(groupId);
+}
+
 export async function fetchDailyTotals(
   groupId: string,
   dates?: string[]
@@ -379,9 +555,17 @@ export async function fetchDailyTotals(
       }
       const { data, error } = await query;
       if (!error && data) {
+        const rows = data as DailyTotals[];
+        const profileMap = await resolveProfileMap(
+          supabase,
+          rows.map((item) => item.updated_by)
+        );
         const cached = getLocalTotals(groupId);
-        for (const item of data) {
-          const total = item as DailyTotals;
+        for (const total of rows) {
+          if (total.updated_by) {
+            total.updated_by_name =
+              profileMap.get(total.updated_by)?.full_name ?? null;
+          }
           map[total.date] = total;
           cached[total.date] = total;
         }
@@ -400,8 +584,6 @@ export async function fetchDailyTotals(
     map = { ...local };
   }
 
-  // NOTE: Shared values in Supabase are the single source of truth for all devices.
-  // Do not overlay device-local fuel params on top of them.
   return map;
 }
 
@@ -415,12 +597,76 @@ export async function saveAttendance(
     mileage_kmpl: number;
     petrol_price: number;
     total_cost?: number;
+  },
+  auditMeta?: {
+    userId?: string | null;
+    userName?: string | null;
   }
 ): Promise<void> {
   if (!groupId) return;
   const customCost =
     fuelParams?.total_cost !== undefined ? fuelParams.total_cost : DEFAULT_FUEL_COST;
   const split = calculateDaySplit(date, members, attendanceState, customCost);
+  const nowIso = new Date().toISOString();
+  const updatedBy = auditMeta?.userId ?? null;
+  const updatedByName = auditMeta?.userName ?? null;
+
+  if (isSupabaseConfigured() && supabase) {
+    try {
+      const rows = Object.entries(split.attendanceMap).map(([memberId, info]) => ({
+        group_id: groupId,
+        date,
+        member_id: memberId,
+        is_present: info.is_present,
+        cost_share: info.cost_share,
+        updated_by: updatedBy,
+        updated_at: nowIso,
+      }));
+
+      if (rows.length > 0) {
+        const { error: attendanceError } = await supabase
+          .from("daily_attendance")
+          .upsert(rows, {
+            onConflict: "group_id,date,member_id",
+          });
+        if (attendanceError) {
+          if (isPermissionOrValidationError(attendanceError)) {
+            throw new Error(attendanceError.message);
+          }
+          console.error("Failed to sync attendance:", attendanceError.message);
+        }
+      }
+
+      const { error: totalsError } = await supabase.from("daily_totals").upsert(
+        {
+          group_id: groupId,
+          date,
+          total_cost: split.total_cost,
+          present_count: split.present_count,
+          is_holiday: split.is_holiday,
+          distance_km: fuelParams?.distance_km ?? 0,
+          mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
+          petrol_price: fuelParams?.petrol_price ?? 0,
+          updated_by: updatedBy,
+          updated_at: nowIso,
+        },
+        {
+          onConflict: "group_id,date",
+        }
+      );
+      if (totalsError) {
+        if (isPermissionOrValidationError(totalsError)) {
+          throw new Error(totalsError.message);
+        }
+        console.error("Failed to sync day totals:", totalsError.message);
+      }
+    } catch (err) {
+      if (err instanceof Error && isPermissionOrValidationError({ message: err.message })) {
+        throw err;
+      }
+      // Network/offline error: fall through to local cache update below
+    }
+  }
 
   if (fuelParams) {
     saveDailyFuelParams(groupId, date, {
@@ -430,7 +676,6 @@ export async function saveAttendance(
     });
   }
 
-  // Always update per-group localStorage cache so offline fallback stays current.
   const existingAttendance = getLocalAttendance(groupId).filter(
     (a) => a.date !== date
   );
@@ -442,6 +687,9 @@ export async function saveAttendance(
       member_id: memberId,
       is_present: info.is_present,
       cost_share: info.cost_share,
+      updated_by: updatedBy,
+      updated_at: nowIso,
+      updated_by_name: updatedByName,
     });
   }
   setLocalAttendance(groupId, existingAttendance);
@@ -456,114 +704,208 @@ export async function saveAttendance(
     distance_km: fuelParams?.distance_km ?? 0,
     mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
     petrol_price: fuelParams?.petrol_price ?? 0,
+    updated_by: updatedBy,
+    updated_at: nowIso,
+    updated_by_name: updatedByName,
   };
   setLocalTotals(groupId, totals);
 
-  if (isSupabaseConfigured() && supabase) {
-    try {
-      const rows = Object.entries(split.attendanceMap).map(([memberId, info]) => ({
-        group_id: groupId,
-        date,
-        member_id: memberId,
-        is_present: info.is_present,
-        cost_share: info.cost_share,
-      }));
-
-      const { error: attendanceError } = await supabase
-        .from("daily_attendance")
-        .upsert(rows, {
-          onConflict: "group_id,date,member_id",
-        });
-      if (attendanceError) {
-        console.error("Failed to sync attendance:", attendanceError.message);
-      }
-
-      // Persist fuel inputs too, so every device loads the same values.
-      const { error: totalsError } = await supabase.from("daily_totals").upsert(
-        {
-          group_id: groupId,
-          date,
-          total_cost: split.total_cost,
-          present_count: split.present_count,
-          is_holiday: split.is_holiday,
-          distance_km: fuelParams?.distance_km ?? 0,
-          mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
-          petrol_price: fuelParams?.petrol_price ?? 0,
-        },
-        {
-          onConflict: "group_id,date",
-        }
-      );
-      if (totalsError) {
-        console.error("Failed to sync day totals:", totalsError.message);
-      }
-      return;
-    } catch {}
+  if (!isSupabaseConfigured()) {
+    broadcastLocalUpdate(groupId);
   }
+}
+
+export async function resetDay(groupId: string, date: string): Promise<void> {
+  if (!groupId || !date) return;
+
+  if (isSupabaseConfigured() && supabase) {
+    const { error: attError } = await supabase
+      .from("daily_attendance")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("date", date);
+    if (attError) {
+      throw new Error(attError.message);
+    }
+
+    const { error: totalsError } = await supabase
+      .from("daily_totals")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("date", date);
+    if (totalsError) {
+      throw new Error(totalsError.message);
+    }
+  }
+
+  const remainingAtt = getLocalAttendance(groupId).filter(
+    (a) => a.date !== date
+  );
+  setLocalAttendance(groupId, remainingAtt);
+
+  const totals = getLocalTotals(groupId);
+  delete totals[date];
+  setLocalTotals(groupId, totals);
+  removeDailyFuelParams(groupId, date);
 
   broadcastLocalUpdate(groupId);
 }
 
-export async function addMember(
+export async function fetchPayments(groupId: string): Promise<Payment[]> {
+  if (!groupId) return [];
+  if (isSupabaseConfigured() && supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("payments")
+        .select("*")
+        .eq("group_id", groupId)
+        .order("paid_on", { ascending: false })
+        .order("created_at", { ascending: false });
+      if (!error && data) {
+        const list = (data as Payment[]).map((p) => ({
+          ...p,
+          amount: Number(p.amount),
+        }));
+        setLocalPayments(groupId, list);
+        return list;
+      }
+    } catch {}
+  }
+  return getLocalPayments(groupId);
+}
+
+export async function createPayment(
   groupId: string,
-  name: string,
-  isCarOwner: boolean = false,
-  userId: string | null = null
-): Promise<Member> {
-  const currentMembers = await fetchMembers(groupId);
-  const effectiveIsOwner = isCarOwner || currentMembers.length === 0;
+  input: {
+    from_member_id: string;
+    to_member_id: string;
+    amount: number;
+    note?: string;
+    paid_on: string;
+    status: PaymentStatus;
+    created_by?: string | null;
+  }
+): Promise<Payment> {
+  if (!groupId) throw new Error("Group is required.");
+  if (!input.amount || input.amount <= 0) {
+    throw new Error("Payment amount must be greater than 0.");
+  }
 
-  const newMember: Member = {
-    id:
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `mem-${Date.now()}`,
-    group_id: groupId,
-    user_id: userId,
-    name,
-    is_car_owner: effectiveIsOwner,
-    is_active: true,
-  };
+  const trimmedNote = input.note?.trim() || null;
 
-  if (isSupabaseConfigured() && supabase && groupId) {
-    if (effectiveIsOwner) {
-      await supabase
-        .from("members")
-        .update({ is_car_owner: false })
-        .eq("group_id", groupId);
-    }
+  if (isSupabaseConfigured() && supabase) {
+    const payload = {
+      group_id: groupId,
+      from_member_id: input.from_member_id,
+      to_member_id: input.to_member_id,
+      amount: Number(input.amount.toFixed(2)),
+      note: trimmedNote,
+      paid_on: input.paid_on,
+      status: input.status,
+      created_by: input.created_by ?? null,
+      confirmed_by:
+        input.status === "confirmed" ? input.created_by ?? null : null,
+    };
+
     const { data, error } = await supabase
-      .from("members")
-      .insert([newMember])
+      .from("payments")
+      .insert([payload])
       .select()
       .single();
+
     if (error) {
       throw new Error(error.message);
     }
-    if (data) {
-      const created = data as Member;
-      const cached = getLocalMembers(groupId);
-      if (effectiveIsOwner) {
-        cached.forEach((m) => {
-          m.is_car_owner = false;
-        });
-      }
-      cached.push(created);
-      setLocalMembers(groupId, cached);
-      return created;
+
+    const created: Payment = {
+      ...(data as Payment),
+      amount: Number((data as Payment).amount),
+    };
+    const cached = getLocalPayments(groupId);
+    setLocalPayments(groupId, [created, ...cached]);
+    return created;
+  }
+
+  const created: Payment = {
+    id:
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `pay-${Date.now()}`,
+    group_id: groupId,
+    from_member_id: input.from_member_id,
+    to_member_id: input.to_member_id,
+    amount: Number(input.amount.toFixed(2)),
+    note: trimmedNote,
+    paid_on: input.paid_on,
+    status: input.status,
+    created_by: input.created_by ?? null,
+    confirmed_by: input.status === "confirmed" ? input.created_by ?? null : null,
+    created_at: new Date().toISOString(),
+  };
+  const cached = getLocalPayments(groupId);
+  setLocalPayments(groupId, [created, ...cached]);
+  broadcastLocalUpdate(groupId);
+  return created;
+}
+
+export async function confirmPayment(
+  groupId: string,
+  paymentId: string,
+  confirmedByUserId?: string | null
+): Promise<void> {
+  if (!groupId || !paymentId) return;
+
+  if (isSupabaseConfigured() && supabase) {
+    const { error } = await supabase
+      .from("payments")
+      .update({
+        status: "confirmed",
+        confirmed_by: confirmedByUserId ?? null,
+      })
+      .eq("group_id", groupId)
+      .eq("id", paymentId);
+    if (error) {
+      throw new Error(error.message);
     }
   }
 
-  const members = getLocalMembers(groupId);
-  if (effectiveIsOwner) {
-    members.forEach((m) => {
-      m.is_car_owner = false;
-    });
+  const cached = getLocalPayments(groupId).map((p) =>
+    p.id === paymentId
+      ? {
+          ...p,
+          status: "confirmed" as const,
+          confirmed_by: confirmedByUserId ?? null,
+        }
+      : p
+  );
+  setLocalPayments(groupId, cached);
+  if (!isSupabaseConfigured()) {
+    broadcastLocalUpdate(groupId);
   }
-  members.push(newMember);
-  setLocalMembers(groupId, members);
-  broadcastLocalUpdate(groupId);
-  return newMember;
+}
+
+export async function deletePayment(
+  groupId: string,
+  paymentId: string
+): Promise<void> {
+  if (!groupId || !paymentId) return;
+
+  if (isSupabaseConfigured() && supabase) {
+    const { error } = await supabase
+      .from("payments")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("id", paymentId);
+    if (error) {
+      throw new Error(error.message);
+    }
+  }
+
+  const cached = getLocalPayments(groupId).filter((p) => p.id !== paymentId);
+  setLocalPayments(groupId, cached);
+  if (!isSupabaseConfigured()) {
+    broadcastLocalUpdate(groupId);
+  }
 }
 
 export async function updateMember(
@@ -660,6 +1002,16 @@ export function subscribeToGroupMembers(
         },
         () => callback()
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "group_members",
+          filter: `group_id=eq.${groupId}`,
+        },
+        () => callback()
+      )
       .subscribe();
 
     return () => {
@@ -707,6 +1059,26 @@ export function subscribeToRealtimeUpdates(
           schema: "public",
           table: "daily_totals",
           filter: `group_id=eq.${groupId}`,
+        },
+        () => callback()
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "payments",
+          filter: `group_id=eq.${groupId}`,
+        },
+        () => callback()
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "groups",
+          filter: `id=eq.${groupId}`,
         },
         () => callback()
       )

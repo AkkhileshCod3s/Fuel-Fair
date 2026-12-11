@@ -13,18 +13,41 @@ import { usePathname, useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import { isPublicAuthPath, normalizeInviteCode } from "@/lib/authUtils";
+import { leaveGroupRpc } from "@/lib/store";
 import type { GroupWithRole, Profile, GroupRole } from "@/lib/types";
 
 const ACTIVE_GROUP_STORAGE_KEY = "fuelfair_active_group_id";
 const USER_GROUPS_CACHE_PREFIX = "fuelfair_user_groups_";
+const LOCAL_GROUP_SETTINGS_KEY = "fuelfair_local_group_settings";
 
 const LOCAL_DEFAULT_GROUP: GroupWithRole = {
   id: "local-default",
   name: "My Carpool",
   owner_id: null,
   invite_code: "LOCAL",
+  default_distance_km: 0,
+  default_mileage_kmpl: 0,
+  default_petrol_price: 0,
   role: "owner",
 };
+
+function readLocalDefaultGroup(): GroupWithRole {
+  if (typeof window === "undefined") return LOCAL_DEFAULT_GROUP;
+  try {
+    const raw = localStorage.getItem(LOCAL_GROUP_SETTINGS_KEY);
+    if (!raw) return LOCAL_DEFAULT_GROUP;
+    return { ...LOCAL_DEFAULT_GROUP, ...JSON.parse(raw) };
+  } catch {
+    return LOCAL_DEFAULT_GROUP;
+  }
+}
+
+export interface GroupSettingsUpdate {
+  name?: string;
+  default_distance_km?: number;
+  default_mileage_kmpl?: number;
+  default_petrol_price?: number;
+}
 
 interface GroupContextValue {
   user: User | null;
@@ -37,6 +60,11 @@ interface GroupContextValue {
   refreshGroups: () => Promise<GroupWithRole[]>;
   createGroup: (name: string) => Promise<GroupWithRole>;
   joinGroupByCode: (code: string) => Promise<{ id: string; name: string }>;
+  updateGroupSettings: (
+    groupId: string,
+    updates: GroupSettingsUpdate
+  ) => Promise<void>;
+  leaveGroup: (groupId: string) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -96,7 +124,7 @@ export function GroupProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [groups, setGroups] = useState<GroupWithRole[]>(() =>
-    configured ? [] : [LOCAL_DEFAULT_GROUP]
+    configured ? [] : [readLocalDefaultGroup()]
   );
   const [activeGroupId, setActiveGroupIdState] = useState<string | null>(() =>
     configured ? null : LOCAL_DEFAULT_GROUP.id
@@ -177,9 +205,7 @@ export function GroupProvider({ children }: { children: ReactNode }) {
       try {
         const { data, error } = await supabase
           .from("group_members")
-          .select(
-            "role, joined_at, groups(id, name, owner_id, invite_code, created_at)"
-          )
+          .select("role, joined_at, groups(*)")
           .eq("user_id", currentUser.id)
           .order("joined_at", { ascending: true });
 
@@ -194,6 +220,9 @@ export function GroupProvider({ children }: { children: ReactNode }) {
             name: groupRaw.name,
             owner_id: groupRaw.owner_id,
             invite_code: groupRaw.invite_code,
+            default_distance_km: Number(groupRaw.default_distance_km ?? 0),
+            default_mileage_kmpl: Number(groupRaw.default_mileage_kmpl ?? 0),
+            default_petrol_price: Number(groupRaw.default_petrol_price ?? 0),
             created_at: groupRaw.created_at,
             role: row.role as GroupRole,
             joined_at: row.joined_at,
@@ -207,7 +236,6 @@ export function GroupProvider({ children }: { children: ReactNode }) {
         persistActiveGroupId(nextId);
         return mapped;
       } catch {
-        // Offline / network fallback to cached group memberships
         const cached = readCachedUserGroups(currentUser.id);
         setGroups(cached);
         const nextId = pickActiveGroupId(cached);
@@ -221,7 +249,7 @@ export function GroupProvider({ children }: { children: ReactNode }) {
   const loadSessionAndGroups = useCallback(async () => {
     const supabase = createClient();
     if (!supabase) {
-      setGroups([LOCAL_DEFAULT_GROUP]);
+      setGroups([readLocalDefaultGroup()]);
       setActiveGroupIdState(LOCAL_DEFAULT_GROUP.id);
       setLoading(false);
       return;
@@ -291,6 +319,45 @@ export function GroupProvider({ children }: { children: ReactNode }) {
     };
   }, [configured, loadSessionAndGroups]);
 
+  // Keep active group metadata (defaults, name, user's role) in sync via realtime
+  useEffect(() => {
+    if (!configured || !user || !activeGroupId) return;
+    const supabase = createClient();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel(`fuelfair_group_meta_${activeGroupId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "groups",
+          filter: `id=eq.${activeGroupId}`,
+        },
+        () => {
+          void fetchUserGroups(user);
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "group_members",
+          filter: `group_id=eq.${activeGroupId}`,
+        },
+        () => {
+          void fetchUserGroups(user);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [configured, user, activeGroupId, fetchUserGroups]);
+
   // Redirect authenticated users with 0 groups to /onboarding when visiting app pages
   useEffect(() => {
     if (!configured || loading) return;
@@ -307,7 +374,7 @@ export function GroupProvider({ children }: { children: ReactNode }) {
   }, [configured, loading, pathname, user, groups.length, router]);
 
   const refreshGroups = useCallback(async (): Promise<GroupWithRole[]> => {
-    if (!configured) return [LOCAL_DEFAULT_GROUP];
+    if (!configured) return [readLocalDefaultGroup()];
     const supabase = createClient();
     if (!supabase) return [];
     const {
@@ -369,6 +436,9 @@ export function GroupProvider({ children }: { children: ReactNode }) {
           name: createdGroup.name,
           owner_id: createdGroup.owner_id,
           invite_code: createdGroup.invite_code,
+          default_distance_km: Number(createdGroup.default_distance_km ?? 0),
+          default_mileage_kmpl: Number(createdGroup.default_mileage_kmpl ?? 0),
+          default_petrol_price: Number(createdGroup.default_petrol_price ?? 0),
           created_at: createdGroup.created_at,
           role: "owner",
         }
@@ -412,6 +482,67 @@ export function GroupProvider({ children }: { children: ReactNode }) {
     [user, ensureProfile, fetchUserGroups, setActiveGroupId]
   );
 
+  const updateGroupSettings = useCallback(
+    async (groupId: string, updates: GroupSettingsUpdate): Promise<void> => {
+      const payload: GroupSettingsUpdate = {};
+      if (updates.name !== undefined) {
+        const trimmed = updates.name.trim();
+        if (!trimmed) throw new Error("Group name cannot be empty.");
+        payload.name = trimmed;
+      }
+      if (updates.default_distance_km !== undefined) {
+        payload.default_distance_km = Math.max(0, updates.default_distance_km);
+      }
+      if (updates.default_mileage_kmpl !== undefined) {
+        payload.default_mileage_kmpl = Math.max(0, updates.default_mileage_kmpl);
+      }
+      if (updates.default_petrol_price !== undefined) {
+        payload.default_petrol_price = Math.max(0, updates.default_petrol_price);
+      }
+
+      const supabase = createClient();
+      if (!supabase) {
+        const current = readLocalDefaultGroup();
+        const next = { ...current, ...payload };
+        if (typeof window !== "undefined") {
+          localStorage.setItem(LOCAL_GROUP_SETTINGS_KEY, JSON.stringify(next));
+        }
+        setGroups([next]);
+        return;
+      }
+
+      const { error } = await supabase
+        .from("groups")
+        .update(payload)
+        .eq("id", groupId);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      if (user) {
+        await fetchUserGroups(user);
+      }
+    },
+    [user, fetchUserGroups]
+  );
+
+  const leaveGroup = useCallback(
+    async (groupId: string): Promise<void> => {
+      await leaveGroupRpc(groupId);
+      if (user) {
+        const updated = await fetchUserGroups(user);
+        if (updated.length === 0) {
+          persistActiveGroupId(null);
+          router.replace("/onboarding");
+        } else if (activeGroupId === groupId) {
+          setActiveGroupId(updated[0].id);
+        }
+      }
+    },
+    [user, activeGroupId, fetchUserGroups, setActiveGroupId, router]
+  );
+
   const signOut = useCallback(async () => {
     const supabase = createClient();
     if (supabase) {
@@ -443,6 +574,8 @@ export function GroupProvider({ children }: { children: ReactNode }) {
       refreshGroups,
       createGroup,
       joinGroupByCode,
+      updateGroupSettings,
+      leaveGroup,
       signOut,
     }),
     [
@@ -456,6 +589,8 @@ export function GroupProvider({ children }: { children: ReactNode }) {
       refreshGroups,
       createGroup,
       joinGroupByCode,
+      updateGroupSettings,
+      leaveGroup,
       signOut,
     ]
   );

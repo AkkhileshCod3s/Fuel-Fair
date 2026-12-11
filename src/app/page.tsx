@@ -16,8 +16,7 @@ import {
 } from "../lib/store";
 import { Member, DailyTotals } from "../lib/types";
 import {
-  getTodayDateString,
-  getEffectiveWorkingDate,
+  getTodayInIST,
   formatFullDate,
   isDateLocked,
   getWeekDays,
@@ -26,6 +25,7 @@ import {
   parseDateString,
   toDateString,
 } from "../lib/dateUtils";
+import { canEditDay, canManageGroupMembers } from "../lib/authUtils";
 import {
   calculateFuelExpense,
   calculateDaySplit,
@@ -44,12 +44,13 @@ import {
   Fuel,
   Gauge,
   Route,
+  AlertCircle,
 } from "lucide-react";
 
 export default function HomePage() {
-  const { activeGroupId, loading: groupLoading } = useGroup();
-  const [todayString] = useState<string>(getTodayDateString());
-  const [selectedDate, setSelectedDate] = useState<string>(getEffectiveWorkingDate());
+  const { user, profile, activeGroup, activeGroupId, loading: groupLoading } = useGroup();
+  const [todayString] = useState<string>(() => getTodayInIST());
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayInIST());
   const [members, setMembers] = useState<Member[]>([]);
   const [attendance, setAttendance] = useState<Record<string, boolean>>({});
   const [weekTotals, setWeekTotals] = useState<Record<string, DailyTotals>>({});
@@ -61,63 +62,98 @@ export default function HomePage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [forceUnlocked, setForceUnlocked] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  const loadData = useCallback(async (groupId: string, dateToLoad: string) => {
-    try {
-      const monday = getMondayOfWeek(dateToLoad);
-      const currentWeekDays = getWeekDays(monday);
-
-      const [membersList, dateAttendance, totalsMap] = await Promise.all([
-        fetchMembers(groupId),
-        fetchAttendanceForDate(groupId, dateToLoad),
-        fetchDailyTotals(groupId, currentWeekDays),
-      ]);
-
-      const activeMembers = membersList.filter((m) => m.is_active);
-      setMembers(membersList);
-      setWeekTotals(totalsMap);
-
-      const attendanceMap: Record<string, boolean> = {};
-      if (dateAttendance.length > 0) {
-        for (const record of dateAttendance) {
-          attendanceMap[record.member_id] = record.is_present;
-        }
-      } else {
-        const dayTotal = totalsMap[dateToLoad];
-        const defaultState = dayTotal?.is_holiday ? false : true;
-        for (const m of activeMembers) {
-          attendanceMap[m.id] = defaultState;
-        }
+  const loadData = useCallback(
+    async (
+      groupId: string,
+      dateToLoad: string,
+      defaults?: {
+        default_distance_km?: number;
+        default_mileage_kmpl?: number;
+        default_petrol_price?: number;
       }
-      setAttendance(attendanceMap);
+    ) => {
+      try {
+        const monday = getMondayOfWeek(dateToLoad);
+        const currentWeekDays = getWeekDays(monday);
 
-      // Fuel inputs: the shared DB record (visible to every device) wins.
-      // A device-local cache is only a fallback for rows not yet synced.
-      // Unentered values are 0 and render as empty inputs (placeholder "0").
-      const localFuel = getDailyFuelParams(groupId, dateToLoad);
-      const dbTotal = totalsMap[dateToLoad];
-      const dVal = Number(dbTotal?.distance_km ?? localFuel?.distance_km ?? 0);
-      const mVal = Number(dbTotal?.mileage_kmpl ?? localFuel?.mileage_kmpl ?? 0);
-      const pVal = Number(dbTotal?.petrol_price ?? localFuel?.petrol_price ?? 0);
-      setDistanceStr(dVal > 0 ? String(dVal) : "");
-      setMileageStr(mVal > 0 ? String(mVal) : "");
-      setPriceStr(pVal > 0 ? String(pVal) : "");
-    } catch {
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+        const [membersList, dateAttendance, totalsMap] = await Promise.all([
+          fetchMembers(groupId),
+          fetchAttendanceForDate(groupId, dateToLoad),
+          fetchDailyTotals(groupId, currentWeekDays),
+        ]);
+
+        const activeMembers = membersList.filter((m) => m.is_active);
+        setMembers(membersList);
+        setWeekTotals(totalsMap);
+
+        const attendanceMap: Record<string, boolean> = {};
+        if (dateAttendance.length > 0) {
+          for (const record of dateAttendance) {
+            attendanceMap[record.member_id] = record.is_present;
+          }
+        } else {
+          const dayTotal = totalsMap[dateToLoad];
+          const defaultState = dayTotal?.is_holiday ? false : true;
+          for (const m of activeMembers) {
+            attendanceMap[m.id] = defaultState;
+          }
+        }
+        setAttendance(attendanceMap);
+
+        // Fuel inputs: shared DB record wins; if a day has no saved values yet,
+        // prefill from the group's saved defaults.
+        const localFuel = getDailyFuelParams(groupId, dateToLoad);
+        const dbTotal = totalsMap[dateToLoad];
+        const hasSavedDay = Boolean(dbTotal || localFuel);
+
+        const dVal = Number(
+          hasSavedDay
+            ? dbTotal?.distance_km ?? localFuel?.distance_km ?? 0
+            : defaults?.default_distance_km ?? 0
+        );
+        const mVal = Number(
+          hasSavedDay
+            ? dbTotal?.mileage_kmpl ?? localFuel?.mileage_kmpl ?? 0
+            : defaults?.default_mileage_kmpl ?? 0
+        );
+        const pVal = Number(
+          hasSavedDay
+            ? dbTotal?.petrol_price ?? localFuel?.petrol_price ?? 0
+            : defaults?.default_petrol_price ?? 0
+        );
+        setDistanceStr(dVal > 0 ? String(dVal) : "");
+        setMileageStr(mVal > 0 ? String(mVal) : "");
+        setPriceStr(pVal > 0 ? String(pVal) : "");
+      } catch {
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!activeGroupId) return;
     const timer = setTimeout(() => {
       setLoading(true);
-      void loadData(activeGroupId, selectedDate);
+      setForceUnlocked(false);
+      setError(null);
+      void loadData(activeGroupId, selectedDate, activeGroup ?? undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [activeGroupId, selectedDate, loadData]);
+  }, [
+    activeGroupId,
+    selectedDate,
+    activeGroup?.default_distance_km,
+    activeGroup?.default_mileage_kmpl,
+    activeGroup?.default_petrol_price,
+    activeGroup,
+    loadData,
+  ]);
 
   useEffect(() => {
     if (!activeGroupId) return;
@@ -141,8 +177,18 @@ export default function HomePage() {
   }, [activeGroupId, selectedDate]);
 
   const activeMembers = members.filter((m) => m.is_active);
+  const role = activeGroup?.role;
+  const isAdmin = canManageGroupMembers(role);
+  const roleCanEditSelected = canEditDay(role, selectedDate, todayString);
+  const isSelectedToday = selectedDate === todayString;
   const isSelectedPast = isDateLocked(selectedDate, todayString);
-  const isLocked = isSelectedPast && !forceUnlocked;
+  const isSelectedFuture = selectedDate > todayString;
+  const isLocked = !roleCanEditSelected || (isSelectedPast && !forceUnlocked);
+  const lockTooltip = !roleCanEditSelected
+    ? "Only group owner or admin can edit days other than today (IST)"
+    : isLocked
+    ? "Unlock this past record to edit"
+    : undefined;
 
   const distanceNum = parseFloat(distanceStr) || 0;
   const mileageNum = parseFloat(mileageStr) || 0;
@@ -160,6 +206,11 @@ export default function HomePage() {
   const costPerPerson = activeMembers.length === 0 ? 0 : currentSplit.cost_per_person;
   const litresNeeded = mileageNum > 0 ? (distanceNum / mileageNum).toFixed(2) : "0.00";
 
+  const auditMeta = {
+    userId: user?.id ?? null,
+    userName: profile?.full_name ?? null,
+  };
+
   const handleToggleMember = async (memberId: string) => {
     if (isLocked || !activeGroupId) return;
     const nextAttendance = {
@@ -167,17 +218,27 @@ export default function HomePage() {
       [memberId]: !attendance[memberId],
     };
     setAttendance(nextAttendance);
+    setError(null);
 
     setSaving(true);
     try {
-      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
-        distance_km: distanceNum,
-        mileage_kmpl: mileageNum,
-        petrol_price: priceNum,
-        total_cost: totalCalculatedFuelCost,
-      });
+      await saveAttendance(
+        activeGroupId,
+        selectedDate,
+        activeMembers,
+        nextAttendance,
+        {
+          distance_km: distanceNum,
+          mileage_kmpl: mileageNum,
+          petrol_price: priceNum,
+          total_cost: totalCalculatedFuelCost,
+        },
+        auditMeta
+      );
       const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save attendance.");
     } finally {
       setSaving(false);
     }
@@ -191,17 +252,27 @@ export default function HomePage() {
       nextAttendance[m.id] = !willBeHoliday;
     }
     setAttendance(nextAttendance);
+    setError(null);
 
     setSaving(true);
     try {
-      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
-        distance_km: distanceNum,
-        mileage_kmpl: mileageNum,
-        petrol_price: priceNum,
-        total_cost: willBeHoliday ? 0 : totalCalculatedFuelCost,
-      });
+      await saveAttendance(
+        activeGroupId,
+        selectedDate,
+        activeMembers,
+        nextAttendance,
+        {
+          distance_km: distanceNum,
+          mileage_kmpl: mileageNum,
+          petrol_price: priceNum,
+          total_cost: willBeHoliday ? 0 : totalCalculatedFuelCost,
+        },
+        auditMeta
+      );
       const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update holiday status.");
     } finally {
       setSaving(false);
     }
@@ -214,17 +285,27 @@ export default function HomePage() {
       nextAttendance[m.id] = present;
     }
     setAttendance(nextAttendance);
+    setError(null);
 
     setSaving(true);
     try {
-      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
-        distance_km: distanceNum,
-        mileage_kmpl: mileageNum,
-        petrol_price: priceNum,
-        total_cost: present ? totalCalculatedFuelCost : 0,
-      });
+      await saveAttendance(
+        activeGroupId,
+        selectedDate,
+        activeMembers,
+        nextAttendance,
+        {
+          distance_km: distanceNum,
+          mileage_kmpl: mileageNum,
+          petrol_price: priceNum,
+          total_cost: present ? totalCalculatedFuelCost : 0,
+        },
+        auditMeta
+      );
       const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update attendance.");
     } finally {
       setSaving(false);
     }
@@ -265,20 +346,32 @@ export default function HomePage() {
         distance_km: d,
         mileage_kmpl: m,
         petrol_price: p,
+        updated_by: user?.id ?? null,
+        updated_by_name: profile?.full_name ?? prev[selectedDate]?.updated_by_name ?? null,
       },
     }));
 
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     const groupIdSnapshot = activeGroupId;
+    const metaSnapshot = { ...auditMeta };
     saveTimeoutRef.current = setTimeout(async () => {
       setSaving(true);
       try {
-        await saveAttendance(groupIdSnapshot, selectedDate, activeMembers, attendance, {
-          distance_km: d,
-          mileage_kmpl: m,
-          petrol_price: p,
-          total_cost: isHoliday ? 0 : total,
-        });
+        await saveAttendance(
+          groupIdSnapshot,
+          selectedDate,
+          activeMembers,
+          attendance,
+          {
+            distance_km: d,
+            mileage_kmpl: m,
+            petrol_price: p,
+            total_cost: isHoliday ? 0 : total,
+          },
+          metaSnapshot
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to save fuel inputs.");
       } finally {
         setSaving(false);
       }
@@ -291,16 +384,23 @@ export default function HomePage() {
   // Persist any debounced fuel-input edit right away, e.g. before switching
   // days/weeks or when the tab is closed, so no entry is ever lost.
   const flushPendingSave = async () => {
-    if (!saveTimeoutRef.current || !activeGroupId) return;
+    if (!saveTimeoutRef.current || !activeGroupId || isLocked) return;
     clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = null;
     try {
-      await saveAttendance(activeGroupId, selectedDate, activeMembers, attendance, {
-        distance_km: distanceNum,
-        mileage_kmpl: mileageNum,
-        petrol_price: priceNum,
-        total_cost: isHoliday ? 0 : totalCalculatedFuelCost,
-      });
+      await saveAttendance(
+        activeGroupId,
+        selectedDate,
+        activeMembers,
+        attendance,
+        {
+          distance_km: distanceNum,
+          mileage_kmpl: mileageNum,
+          petrol_price: priceNum,
+          total_cost: isHoliday ? 0 : totalCalculatedFuelCost,
+        },
+        auditMeta
+      );
     } catch {}
   };
 
@@ -341,7 +441,16 @@ export default function HomePage() {
       <Navigation />
       <PWAInstaller />
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-3.5 sm:px-4 py-5 pb-28 md:pb-12">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3.5 sm:px-4 py-5 pb-mobile-nav">
+        {error && (
+          <div
+            role="alert"
+            className="mb-4 p-3 rounded-xl border border-[var(--accent-red)]/50 bg-[var(--accent-red-soft)] text-xs text-[var(--text-main)] flex items-start gap-2"
+          >
+            <AlertCircle className="w-4 h-4 text-[var(--accent-red)] shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-7 flex flex-col gap-5">
             <div className="flex flex-col gap-2.5 p-3.5 sm:p-4 rounded-2xl border border-[var(--border-dim)] bg-[var(--bg-surface)] shadow-md">
@@ -461,6 +570,7 @@ export default function HomePage() {
                       min="0"
                       step="any"
                       disabled={isLocked}
+                      title={lockTooltip}
                       placeholder="0"
                       value={distanceStr}
                       onChange={(e) => handleFuelInputChange("distance", e.target.value)}
@@ -481,6 +591,7 @@ export default function HomePage() {
                       min="0"
                       step="any"
                       disabled={isLocked}
+                      title={lockTooltip}
                       placeholder="0"
                       value={mileageStr}
                       onChange={(e) => handleFuelInputChange("mileage", e.target.value)}
@@ -502,6 +613,7 @@ export default function HomePage() {
                       min="0"
                       step="any"
                       disabled={isLocked}
+                      title={lockTooltip}
                       placeholder="0"
                       value={priceStr}
                       onChange={(e) => handleFuelInputChange("price", e.target.value)}
@@ -548,7 +660,17 @@ export default function HomePage() {
                 </div>
 
                 <div className="flex items-center gap-2 text-xs text-[var(--text-dim)] font-num">
-                  {isLocked ? (
+                  {!roleCanEditSelected ? (
+                    <button
+                      type="button"
+                      disabled
+                      title="Only group owner or admin can edit days other than today (IST)"
+                      className="flex items-center gap-1 text-[11px] font-heading font-medium text-[var(--text-dim)] opacity-60 cursor-not-allowed"
+                    >
+                      <Lock className="w-3 h-3" />{" "}
+                      {isSelectedFuture ? "Future Date (Admin only)" : "Past Record (Admin only)"}
+                    </button>
+                  ) : isLocked ? (
                     <button
                       type="button"
                       onClick={() => setForceUnlocked(true)}
@@ -564,6 +686,10 @@ export default function HomePage() {
                     >
                       <Unlock className="w-3 h-3" /> Editing Past Record
                     </button>
+                  ) : isAdmin && !isSelectedToday ? (
+                    <span className="flex items-center gap-1 text-[11px] font-heading text-[var(--accent-amber)]">
+                      <Unlock className="w-3 h-3" /> Admin Edit Mode
+                    </span>
                   ) : (
                     <span className="flex items-center gap-1 text-[11px] font-heading text-[var(--accent-teal)]">
                       <Clock className="w-3 h-3" /> Active Today
@@ -605,12 +731,19 @@ export default function HomePage() {
               </div>
 
               <div className="pt-2 border-t border-[var(--border-dim)] flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[11px] text-[var(--text-dim)]">
-                  {activeMembers.length === 0 && "No members in carpool yet. Add your group members."}
-                  {activeMembers.length > 0 && isHoliday && "Day marked as Holiday / Off. Fuel cost = ₹0 for everyone."}
-                  {activeMembers.length > 0 && !isHoliday && presentCount === 0 && "Zero present members. Cost = ₹0 (nil) for everyone."}
-                  {activeMembers.length > 0 && !isHoliday && presentCount === 1 && `Only 1 member present. Absorbs full ₹${totalCalculatedFuelCost.toFixed(2)} alone.`}
-                  {activeMembers.length > 0 && !isHoliday && presentCount > 1 && `₹${totalCalculatedFuelCost.toFixed(2)} split equally among ${presentCount} present members.`}
+                <div className="text-[11px] text-[var(--text-dim)] flex flex-col gap-0.5">
+                  <span>
+                    {activeMembers.length === 0 && "No members in carpool yet. Share your invite code on Members."}
+                    {activeMembers.length > 0 && isHoliday && "Day marked as Holiday / Off. Fuel cost = ₹0 for everyone."}
+                    {activeMembers.length > 0 && !isHoliday && presentCount === 0 && "Zero present members. Cost = ₹0 (nil) for everyone."}
+                    {activeMembers.length > 0 && !isHoliday && presentCount === 1 && `Only 1 member present. Absorbs full ₹${totalCalculatedFuelCost.toFixed(2)} alone.`}
+                    {activeMembers.length > 0 && !isHoliday && presentCount > 1 && `₹${totalCalculatedFuelCost.toFixed(2)} split equally among ${presentCount} present members.`}
+                  </span>
+                  {weekTotals[selectedDate]?.updated_by_name && (
+                    <span className="text-[10px] text-[var(--text-dim)]">
+                      Last edited by <strong className="text-[var(--text-main)]">{weekTotals[selectedDate].updated_by_name}</strong>
+                    </span>
+                  )}
                 </div>
 
                 {!isLocked && activeMembers.length > 0 && (
@@ -733,6 +866,7 @@ export default function HomePage() {
                         <button
                           type="button"
                           disabled={isLocked}
+                          title={lockTooltip}
                           onClick={() => handleToggleMember(member.id)}
                           aria-label={`Toggle attendance for ${member.name}`}
                           className={`w-14 h-8 rounded-full p-1 transition-colors duration-200 ease-in-out focus:outline-none border ${

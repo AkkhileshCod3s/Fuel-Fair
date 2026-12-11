@@ -1,4 +1,5 @@
 import { GroupRole } from "./types";
+import { getTodayInIST } from "./dateUtils";
 
 export const MIN_PASSWORD_LENGTH = 8;
 
@@ -50,6 +51,68 @@ export function normalizeInviteCode(code: string): string {
  */
 export function canManageGroupMembers(role: GroupRole | null | undefined): boolean {
   return role === "owner" || role === "admin";
+}
+
+/**
+ * Returns true if the role permits editing group settings (name & fuel defaults).
+ */
+export function canEditGroupSettings(role: GroupRole | null | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
+/**
+ * Returns true if the role permits promoting/demoting members (owner only).
+ */
+export function canChangeMemberRoles(role: GroupRole | null | undefined): boolean {
+  return role === "owner";
+}
+
+/**
+ * Returns true if the role permits confirming or rejecting payments.
+ */
+export function canConfirmPayments(role: GroupRole | null | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
+/**
+ * Returns true if the user with `role` can edit attendance/fuel for `dateStr`.
+ * Owners/admins can edit any date; regular members can edit today in Asia/Kolkata only.
+ */
+export function canEditDay(
+  role: GroupRole | null | undefined,
+  dateStr: string,
+  todayIST: string = getTodayInIST()
+): boolean {
+  if (role === "owner" || role === "admin") return true;
+  if (role === "member") return dateStr === todayIST;
+  return false;
+}
+
+/**
+ * Returns true if the user with `role` can reset (delete) a day's records.
+ */
+export function canResetDay(role: GroupRole | null | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
+/**
+ * Returns true if the user can leave the group (non-owners only).
+ */
+export function canLeaveGroup(role: GroupRole | null | undefined): boolean {
+  return role === "admin" || role === "member";
+}
+
+/**
+ * Returns true if `callerRole` can remove a member holding `targetRole`.
+ */
+export function canRemoveMember(
+  callerRole: GroupRole | null | undefined,
+  targetRole: GroupRole | null | undefined
+): boolean {
+  if (targetRole === "owner") return false;
+  if (callerRole === "owner") return targetRole === "admin" || targetRole === "member";
+  if (callerRole === "admin") return targetRole === "member";
+  return false;
 }
 
 /**
