@@ -187,7 +187,7 @@ function OnboardingContent() {
               </h2>
             </div>
             <p className="text-xs text-[var(--text-dim)]">
-              Enter the 8-character invite code shared by your carpool group owner, then claim your name on the Members page.
+              Enter the 8-character invite code shared by your carpool group owner to join the roster.
             </p>
 
             <div className="flex flex-col sm:flex-row gap-2 mt-1">

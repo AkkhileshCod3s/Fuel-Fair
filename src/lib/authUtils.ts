@@ -1,4 +1,4 @@
-import { GroupRole, Member } from "./types";
+import { GroupRole } from "./types";
 
 export const MIN_PASSWORD_LENGTH = 8;
 
@@ -57,16 +57,4 @@ export function canManageGroupMembers(role: GroupRole | null | undefined): boole
  */
 export function getGroupStorageKey(baseKey: string, groupId: string): string {
   return `${baseKey}_${groupId}`;
-}
-
-/**
- * Determines whether the signed-in user can claim an unlinked member entry.
- */
-export function canClaimMember(
-  member: Member,
-  currentUserId: string | null | undefined,
-  alreadyClaimedByUser: boolean
-): boolean {
-  if (!currentUserId || alreadyClaimedByUser) return false;
-  return !member.user_id;
 }

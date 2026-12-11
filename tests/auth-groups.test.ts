@@ -7,10 +7,8 @@ import {
   normalizeInviteCode,
   canManageGroupMembers,
   getGroupStorageKey,
-  canClaimMember,
   MIN_PASSWORD_LENGTH,
 } from "../src/lib/authUtils";
-import type { Member } from "../src/lib/types";
 
 test("isPublicAuthPath allows auth routes and blocks app routes", () => {
   assert.equal(isPublicAuthPath("/login"), true);
@@ -66,26 +64,4 @@ test("getGroupStorageKey scopes keys per group", () => {
     getGroupStorageKey("fuelfair_totals_v3", "g1"),
     getGroupStorageKey("fuelfair_totals_v3", "g2")
   );
-});
-
-test("canClaimMember allows claiming only unlinked members when user has not claimed yet", () => {
-  const unlinked: Member = {
-    id: "m1",
-    name: "Rohan",
-    is_car_owner: false,
-    is_active: true,
-    user_id: null,
-  };
-  const linked: Member = {
-    id: "m2",
-    name: "Priya",
-    is_car_owner: false,
-    is_active: true,
-    user_id: "user-2",
-  };
-
-  assert.equal(canClaimMember(unlinked, "user-1", false), true);
-  assert.equal(canClaimMember(unlinked, "user-1", true), false);
-  assert.equal(canClaimMember(unlinked, null, false), false);
-  assert.equal(canClaimMember(linked, "user-1", false), false);
 });

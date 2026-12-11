@@ -24,6 +24,7 @@ export interface Member {
   id: string;
   group_id?: string;
   user_id?: string | null;
+  linked_account_name?: string | null;
   name: string;
   is_car_owner: boolean;
   created_at?: string;

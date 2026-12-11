@@ -270,6 +270,36 @@ export async function fetchMembers(groupId: string): Promise<Member[]> {
         .order("created_at", { ascending: true });
       if (!error && data) {
         const list = data as Member[];
+        const userIds = Array.from(
+          new Set(
+            list
+              .map((m) => m.user_id)
+              .filter((id): id is string => Boolean(id))
+          )
+        );
+
+        if (userIds.length > 0) {
+          try {
+            const { data: profilesData, error: profilesError } = await supabase
+              .from("profiles")
+              .select("id, full_name")
+              .in("id", userIds);
+            if (!profilesError && profilesData) {
+              const nameById = new Map<string, string | null>(
+                profilesData.map((p: { id: string; full_name: string | null }) => [
+                  p.id,
+                  p.full_name,
+                ])
+              );
+              for (const member of list) {
+                if (member.user_id) {
+                  member.linked_account_name = nameById.get(member.user_id) ?? null;
+                }
+              }
+            }
+          } catch {}
+        }
+
         setLocalMembers(groupId, list);
         return list;
       }
@@ -585,39 +615,59 @@ export async function setMemberActiveStatus(
   await updateMember(groupId, id, { is_active: isActive });
 }
 
-export async function claimMember(
+function subscribeToLocalUpdates(
   groupId: string,
-  memberId: string,
-  userId: string
-): Promise<Member | null> {
-  if (!groupId || !memberId || !userId) return null;
+  callback: () => void
+): () => void {
+  const handleLocal = () => callback();
+  let bc: BroadcastChannel | null = null;
+  try {
+    bc = new BroadcastChannel("fuelfair_sync");
+    bc.onmessage = (event) => {
+      if (!event.data?.groupId || event.data.groupId === groupId) {
+        callback();
+      }
+    };
+  } catch {}
 
-  if (isSupabaseConfigured() && supabase) {
-    const { data, error } = await supabase.rpc("claim_member", {
-      p_member_id: memberId,
-    });
-    if (error) {
-      throw new Error(error.message);
-    }
-    const claimed = data as Member;
-    const members = getLocalMembers(groupId);
-    const idx = members.findIndex((m) => m.id === memberId);
-    if (idx !== -1) {
-      members[idx] = { ...members[idx], user_id: userId };
-      setLocalMembers(groupId, members);
-    }
-    return claimed;
+  window.addEventListener("fuelfair_local_update", handleLocal);
+  window.addEventListener("storage", handleLocal);
+
+  return () => {
+    window.removeEventListener("fuelfair_local_update", handleLocal);
+    window.removeEventListener("storage", handleLocal);
+    if (bc) bc.close();
+  };
+}
+
+export function subscribeToGroupMembers(
+  groupId: string,
+  callback: () => void
+): () => void {
+  if (!groupId) return () => {};
+
+  const client = supabase;
+  if (isSupabaseConfigured() && client) {
+    const channel = client
+      .channel(`fuelfair_members_sync_${groupId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "members",
+          filter: `group_id=eq.${groupId}`,
+        },
+        () => callback()
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }
 
-  const members = getLocalMembers(groupId);
-  const idx = members.findIndex((m) => m.id === memberId);
-  if (idx !== -1) {
-    members[idx] = { ...members[idx], user_id: userId };
-    setLocalMembers(groupId, members);
-    broadcastLocalUpdate(groupId);
-    return members[idx];
-  }
-  return null;
+  return subscribeToLocalUpdates(groupId, callback);
 }
 
 export function subscribeToRealtimeUpdates(
@@ -667,23 +717,5 @@ export function subscribeToRealtimeUpdates(
     };
   }
 
-  const handleLocal = () => callback();
-  let bc: BroadcastChannel | null = null;
-  try {
-    bc = new BroadcastChannel("fuelfair_sync");
-    bc.onmessage = (event) => {
-      if (!event.data?.groupId || event.data.groupId === groupId) {
-        callback();
-      }
-    };
-  } catch {}
-
-  window.addEventListener("fuelfair_local_update", handleLocal);
-  window.addEventListener("storage", handleLocal);
-
-  return () => {
-    window.removeEventListener("fuelfair_local_update", handleLocal);
-    window.removeEventListener("storage", handleLocal);
-    if (bc) bc.close();
-  };
+  return subscribeToLocalUpdates(groupId, callback);
 }
