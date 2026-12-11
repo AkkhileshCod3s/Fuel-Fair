@@ -3,12 +3,13 @@
 import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { Navigation } from "../../components/Navigation";
+import { useGroup } from "../../components/GroupProvider";
 import {
   fetchMembers,
   fetchAttendanceForRange,
   fetchDailyTotals,
   subscribeToRealtimeUpdates,
-  getWeekPaidStatus,
+  fetchWeekPaidStatus,
   setWeekMemberPaid,
 } from "../../lib/store";
 import { Member, DailyAttendance, DailyTotals } from "../../lib/types";
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 
 export default function WeeklyPage() {
+  const { activeGroupId } = useGroup();
   const currentMonday = getMondayOfWeek(getTodayDateString());
   const [members, setMembers] = useState<Member[]>([]);
   const [attendances, setAttendances] = useState<DailyAttendance[]>([]);
@@ -36,39 +38,41 @@ export default function WeeklyPage() {
   const [isOpen, setIsOpen] = useState<boolean>(true);
   const [paidStatus, setPaidStatus] = useState<Record<string, boolean>>({});
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (groupId: string) => {
     try {
       const days = getWeekDays(currentMonday);
       const start = days[0];
       const end = days[days.length - 1];
 
-      const [membersList, weekAtt, totals] = await Promise.all([
-        fetchMembers(),
-        fetchAttendanceForRange(start, end),
-        fetchDailyTotals(days),
+      const [membersList, weekAtt, totals, paid] = await Promise.all([
+        fetchMembers(groupId),
+        fetchAttendanceForRange(groupId, start, end),
+        fetchDailyTotals(groupId, days),
+        fetchWeekPaidStatus(groupId, currentMonday),
       ]);
 
       setMembers(membersList);
       setAttendances(weekAtt);
       setTotalsMap(totals);
-      setPaidStatus(getWeekPaidStatus(currentMonday));
+      setPaidStatus(paid);
     } catch {}
   }, [currentMonday]);
 
   useEffect(() => {
+    if (!activeGroupId) return;
     const timer = setTimeout(() => {
-      void loadData();
+      void loadData(activeGroupId);
     }, 0);
 
-    const unsubscribe = subscribeToRealtimeUpdates(() => {
-      void loadData();
+    const unsubscribe = subscribeToRealtimeUpdates(activeGroupId, () => {
+      void loadData(activeGroupId);
     });
 
     return () => {
       clearTimeout(timer);
       unsubscribe();
     };
-  }, [loadData]);
+  }, [activeGroupId, loadData]);
 
   const summary: AggregatedWeekResult = aggregateWeekAttendance(
     currentMonday,
@@ -78,9 +82,10 @@ export default function WeeklyPage() {
   );
 
   const togglePaid = (memberId: string, memberName: string) => {
+    if (!activeGroupId) return;
     const isCurrentlyPaid = !!(paidStatus[memberId] || paidStatus[memberName.trim().toLowerCase()]);
     const nextState = !isCurrentlyPaid;
-    setWeekMemberPaid(currentMonday, memberId, nextState, memberName);
+    setWeekMemberPaid(activeGroupId, currentMonday, memberId, nextState, memberName);
     setPaidStatus((prev) => ({
       ...prev,
       [memberId]: nextState,

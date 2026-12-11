@@ -1,24 +1,30 @@
 import { supabase, isSupabaseConfigured } from "./supabase";
 import { Member, DailyAttendance, DailyTotals } from "./types";
 import { calculateDaySplit, DEFAULT_FUEL_COST } from "./calculations";
+import { getGroupStorageKey } from "./authUtils";
 
 const INITIAL_MEMBERS: Member[] = [];
 
-const LOCAL_STORAGE_MEMBERS_KEY = "fuelfair_members_v2";
-const LOCAL_STORAGE_ATTENDANCE_KEY = "fuelfair_attendance_v2";
-const LOCAL_STORAGE_TOTALS_KEY = "fuelfair_totals_v2";
-const LOCAL_STORAGE_FUEL_PARAMS_KEY = "fuelfair_fuel_params";
-const LOCAL_STORAGE_DAILY_FUEL_KEY = "fuelfair_daily_fuel_v1";
-const LOCAL_STORAGE_WEEK_PAID_KEY = "fuelfair_week_paid_v1";
+const LOCAL_STORAGE_MEMBERS_BASE = "fuelfair_members_v3";
+const LOCAL_STORAGE_ATTENDANCE_BASE = "fuelfair_attendance_v3";
+const LOCAL_STORAGE_TOTALS_BASE = "fuelfair_totals_v3";
+const LOCAL_STORAGE_FUEL_PARAMS_BASE = "fuelfair_fuel_params_v2";
+const LOCAL_STORAGE_DAILY_FUEL_BASE = "fuelfair_daily_fuel_v2";
+const LOCAL_STORAGE_WEEK_PAID_BASE = "fuelfair_week_paid_v2";
 
-export function getDailyFuelParams(date: string): {
+export function getDailyFuelParams(
+  groupId: string,
+  date: string
+): {
   distance_km: number;
   mileage_kmpl: number;
   petrol_price: number;
 } | null {
-  if (typeof window === "undefined") return null;
+  if (typeof window === "undefined" || !groupId) return null;
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_DAILY_FUEL_KEY);
+    const raw = localStorage.getItem(
+      getGroupStorageKey(LOCAL_STORAGE_DAILY_FUEL_BASE, groupId)
+    );
     if (!raw) return null;
     const map = JSON.parse(raw);
     return map[date] || null;
@@ -28,6 +34,7 @@ export function getDailyFuelParams(date: string): {
 }
 
 export function saveDailyFuelParams(
+  groupId: string,
   date: string,
   params: {
     distance_km: number;
@@ -35,19 +42,25 @@ export function saveDailyFuelParams(
     petrol_price: number;
   }
 ): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !groupId) return;
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_DAILY_FUEL_KEY);
+    const key = getGroupStorageKey(LOCAL_STORAGE_DAILY_FUEL_BASE, groupId);
+    const raw = localStorage.getItem(key);
     const map = raw ? JSON.parse(raw) : {};
     map[date] = params;
-    localStorage.setItem(LOCAL_STORAGE_DAILY_FUEL_KEY, JSON.stringify(map));
+    localStorage.setItem(key, JSON.stringify(map));
   } catch {}
 }
 
-export function getWeekPaidStatus(weekStart: string): Record<string, boolean> {
-  if (typeof window === "undefined") return {};
+export function getWeekPaidStatus(
+  groupId: string,
+  weekStart: string
+): Record<string, boolean> {
+  if (typeof window === "undefined" || !groupId) return {};
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_WEEK_PAID_KEY);
+    const raw = localStorage.getItem(
+      getGroupStorageKey(LOCAL_STORAGE_WEEK_PAID_BASE, groupId)
+    );
     if (!raw) return {};
     const map = JSON.parse(raw);
     return map[weekStart] || {};
@@ -56,13 +69,17 @@ export function getWeekPaidStatus(weekStart: string): Record<string, boolean> {
   }
 }
 
-export async function fetchWeekPaidStatus(weekStart: string): Promise<Record<string, boolean>> {
-  const local = getWeekPaidStatus(weekStart);
-  if (isSupabaseConfigured() && supabase) {
+export async function fetchWeekPaidStatus(
+  groupId: string,
+  weekStart: string
+): Promise<Record<string, boolean>> {
+  const local = getWeekPaidStatus(groupId, weekStart);
+  if (isSupabaseConfigured() && supabase && groupId) {
     try {
       const { data, error } = await supabase
         .from("weekly_payments")
         .select("*")
+        .eq("group_id", groupId)
         .eq("week_start", weekStart);
       if (!error && data && data.length > 0) {
         const merged = { ...local };
@@ -70,10 +87,11 @@ export async function fetchWeekPaidStatus(weekStart: string): Promise<Record<str
           merged[row.member_id] = row.is_paid;
         }
         if (typeof window !== "undefined") {
-          const raw = localStorage.getItem(LOCAL_STORAGE_WEEK_PAID_KEY);
+          const key = getGroupStorageKey(LOCAL_STORAGE_WEEK_PAID_BASE, groupId);
+          const raw = localStorage.getItem(key);
           const map = raw ? JSON.parse(raw) : {};
           map[weekStart] = merged;
-          localStorage.setItem(LOCAL_STORAGE_WEEK_PAID_KEY, JSON.stringify(map));
+          localStorage.setItem(key, JSON.stringify(map));
         }
         return merged;
       }
@@ -82,41 +100,54 @@ export async function fetchWeekPaidStatus(weekStart: string): Promise<Record<str
   return local;
 }
 
-export function setWeekMemberPaid(weekStart: string, memberId: string, paid: boolean, memberName?: string): void {
-  if (typeof window === "undefined") return;
+export function setWeekMemberPaid(
+  groupId: string,
+  weekStart: string,
+  memberId: string,
+  paid: boolean,
+  memberName?: string
+): void {
+  if (typeof window === "undefined" || !groupId) return;
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_WEEK_PAID_KEY);
+    const key = getGroupStorageKey(LOCAL_STORAGE_WEEK_PAID_BASE, groupId);
+    const raw = localStorage.getItem(key);
     const map = raw ? JSON.parse(raw) : {};
     if (!map[weekStart]) map[weekStart] = {};
     map[weekStart][memberId] = paid;
     if (memberName) {
       map[weekStart][memberName.trim().toLowerCase()] = paid;
     }
-    localStorage.setItem(LOCAL_STORAGE_WEEK_PAID_KEY, JSON.stringify(map));
-    broadcastLocalUpdate();
+    localStorage.setItem(key, JSON.stringify(map));
+    broadcastLocalUpdate(groupId);
   } catch {}
 
   if (isSupabaseConfigured() && supabase) {
     supabase
       .from("weekly_payments")
-      .upsert({
-        week_start: weekStart,
-        member_id: memberId,
-        is_paid: paid,
-      })
+      .upsert(
+        {
+          group_id: groupId,
+          week_start: weekStart,
+          member_id: memberId,
+          is_paid: paid,
+        },
+        { onConflict: "group_id,week_start,member_id" }
+      )
       .then(() => {}, () => {});
   }
 }
 
-export function getSavedFuelParams(): {
+export function getSavedFuelParams(groupId: string): {
   distance_km: number;
   mileage_kmpl: number;
   petrol_price: number;
 } {
   // Defaults are zero: an unentered value must never masquerade as 40/16/100.
   const ZEROS = { distance_km: 0, mileage_kmpl: 0, petrol_price: 0 };
-  if (typeof window === "undefined") return ZEROS;
-  const raw = localStorage.getItem(LOCAL_STORAGE_FUEL_PARAMS_KEY);
+  if (typeof window === "undefined" || !groupId) return ZEROS;
+  const raw = localStorage.getItem(
+    getGroupStorageKey(LOCAL_STORAGE_FUEL_PARAMS_BASE, groupId)
+  );
   if (!raw) return ZEROS;
   try {
     return JSON.parse(raw);
@@ -125,21 +156,28 @@ export function getSavedFuelParams(): {
   }
 }
 
-export function saveDefaultFuelParams(params: {
-  distance_km: number;
-  mileage_kmpl: number;
-  petrol_price: number;
-}): void {
-  if (typeof window !== "undefined") {
-    localStorage.setItem(LOCAL_STORAGE_FUEL_PARAMS_KEY, JSON.stringify(params));
+export function saveDefaultFuelParams(
+  groupId: string,
+  params: {
+    distance_km: number;
+    mileage_kmpl: number;
+    petrol_price: number;
+  }
+): void {
+  if (typeof window !== "undefined" && groupId) {
+    localStorage.setItem(
+      getGroupStorageKey(LOCAL_STORAGE_FUEL_PARAMS_BASE, groupId),
+      JSON.stringify(params)
+    );
   }
 }
 
-function getLocalMembers(): Member[] {
-  if (typeof window === "undefined") return INITIAL_MEMBERS;
-  const raw = localStorage.getItem(LOCAL_STORAGE_MEMBERS_KEY);
+function getLocalMembers(groupId: string): Member[] {
+  if (typeof window === "undefined" || !groupId) return INITIAL_MEMBERS;
+  const key = getGroupStorageKey(LOCAL_STORAGE_MEMBERS_BASE, groupId);
+  const raw = localStorage.getItem(key);
   if (!raw) {
-    localStorage.setItem(LOCAL_STORAGE_MEMBERS_KEY, JSON.stringify(INITIAL_MEMBERS));
+    localStorage.setItem(key, JSON.stringify(INITIAL_MEMBERS));
     return INITIAL_MEMBERS;
   }
   try {
@@ -149,9 +187,21 @@ function getLocalMembers(): Member[] {
   }
 }
 
-function getLocalAttendance(): DailyAttendance[] {
-  if (typeof window === "undefined") return [];
-  const raw = localStorage.getItem(LOCAL_STORAGE_ATTENDANCE_KEY);
+function setLocalMembers(groupId: string, members: Member[]): void {
+  if (typeof window === "undefined" || !groupId) return;
+  try {
+    localStorage.setItem(
+      getGroupStorageKey(LOCAL_STORAGE_MEMBERS_BASE, groupId),
+      JSON.stringify(members)
+    );
+  } catch {}
+}
+
+function getLocalAttendance(groupId: string): DailyAttendance[] {
+  if (typeof window === "undefined" || !groupId) return [];
+  const raw = localStorage.getItem(
+    getGroupStorageKey(LOCAL_STORAGE_ATTENDANCE_BASE, groupId)
+  );
   if (!raw) return [];
   try {
     return JSON.parse(raw);
@@ -160,9 +210,21 @@ function getLocalAttendance(): DailyAttendance[] {
   }
 }
 
-function getLocalTotals(): Record<string, DailyTotals> {
-  if (typeof window === "undefined") return {};
-  const raw = localStorage.getItem(LOCAL_STORAGE_TOTALS_KEY);
+function setLocalAttendance(groupId: string, attendance: DailyAttendance[]): void {
+  if (typeof window === "undefined" || !groupId) return;
+  try {
+    localStorage.setItem(
+      getGroupStorageKey(LOCAL_STORAGE_ATTENDANCE_BASE, groupId),
+      JSON.stringify(attendance)
+    );
+  } catch {}
+}
+
+function getLocalTotals(groupId: string): Record<string, DailyTotals> {
+  if (typeof window === "undefined" || !groupId) return {};
+  const raw = localStorage.getItem(
+    getGroupStorageKey(LOCAL_STORAGE_TOTALS_BASE, groupId)
+  );
   if (!raw) return {};
   try {
     return JSON.parse(raw);
@@ -171,84 +233,141 @@ function getLocalTotals(): Record<string, DailyTotals> {
   }
 }
 
-function broadcastLocalUpdate() {
+function setLocalTotals(
+  groupId: string,
+  totals: Record<string, DailyTotals>
+): void {
+  if (typeof window === "undefined" || !groupId) return;
+  try {
+    localStorage.setItem(
+      getGroupStorageKey(LOCAL_STORAGE_TOTALS_BASE, groupId),
+      JSON.stringify(totals)
+    );
+  } catch {}
+}
+
+function broadcastLocalUpdate(groupId?: string) {
   if (typeof window !== "undefined") {
     try {
       const channel = new BroadcastChannel("fuelfair_sync");
-      channel.postMessage({ type: "SYNC" });
+      channel.postMessage({ type: "SYNC", groupId });
       channel.close();
     } catch {}
-    window.dispatchEvent(new Event("fuelfair_local_update"));
+    window.dispatchEvent(
+      new CustomEvent("fuelfair_local_update", { detail: { groupId } })
+    );
   }
 }
 
-export async function fetchMembers(): Promise<Member[]> {
+export async function fetchMembers(groupId: string): Promise<Member[]> {
+  if (!groupId) return [];
   if (isSupabaseConfigured() && supabase) {
-    const { data, error } = await supabase
-      .from("members")
-      .select("*")
-      .order("created_at", { ascending: true });
-    if (!error && data) {
-      return data as Member[];
-    }
+    try {
+      const { data, error } = await supabase
+        .from("members")
+        .select("*")
+        .eq("group_id", groupId)
+        .order("created_at", { ascending: true });
+      if (!error && data) {
+        const list = data as Member[];
+        setLocalMembers(groupId, list);
+        return list;
+      }
+    } catch {}
   }
-  return getLocalMembers();
+  return getLocalMembers(groupId);
 }
 
-export async function fetchAttendanceForDate(date: string): Promise<DailyAttendance[]> {
+export async function fetchAttendanceForDate(
+  groupId: string,
+  date: string
+): Promise<DailyAttendance[]> {
+  if (!groupId) return [];
   if (isSupabaseConfigured() && supabase) {
-    const { data, error } = await supabase
-      .from("daily_attendance")
-      .select("*")
-      .eq("date", date);
-    if (!error && data) {
-      return data as DailyAttendance[];
-    }
+    try {
+      const { data, error } = await supabase
+        .from("daily_attendance")
+        .select("*")
+        .eq("group_id", groupId)
+        .eq("date", date);
+      if (!error && data) {
+        const rows = data as DailyAttendance[];
+        const merged = getLocalAttendance(groupId).filter((a) => a.date !== date);
+        merged.push(...rows);
+        setLocalAttendance(groupId, merged);
+        return rows;
+      }
+    } catch {}
   }
-  const all = getLocalAttendance();
+  const all = getLocalAttendance(groupId);
   return all.filter((a) => a.date === date);
 }
 
 export async function fetchAttendanceForRange(
+  groupId: string,
   startDate: string,
   endDate: string
 ): Promise<DailyAttendance[]> {
+  if (!groupId) return [];
   if (isSupabaseConfigured() && supabase) {
-    const { data, error } = await supabase
-      .from("daily_attendance")
-      .select("*")
-      .gte("date", startDate)
-      .lte("date", endDate);
-    if (!error && data) {
-      return data as DailyAttendance[];
-    }
+    try {
+      const { data, error } = await supabase
+        .from("daily_attendance")
+        .select("*")
+        .eq("group_id", groupId)
+        .gte("date", startDate)
+        .lte("date", endDate);
+      if (!error && data) {
+        const rows = data as DailyAttendance[];
+        const outside = getLocalAttendance(groupId).filter(
+          (a) => a.date < startDate || a.date > endDate
+        );
+        setLocalAttendance(groupId, [...outside, ...rows]);
+        return rows;
+      }
+    } catch {}
   }
-  const all = getLocalAttendance();
+  const all = getLocalAttendance(groupId);
   return all.filter((a) => a.date >= startDate && a.date <= endDate);
 }
 
-export async function fetchDailyTotals(dates?: string[]): Promise<Record<string, DailyTotals>> {
+export async function fetchDailyTotals(
+  groupId: string,
+  dates?: string[]
+): Promise<Record<string, DailyTotals>> {
+  if (!groupId) return {};
   let map: Record<string, DailyTotals> = {};
+
   if (isSupabaseConfigured() && supabase) {
-    let query = supabase.from("daily_totals").select("*");
-    if (dates && dates.length > 0) {
-      query = query.in("date", dates);
-    }
-    const { data, error } = await query;
-    if (!error && data) {
-      for (const item of data) {
-        map[item.date] = item as DailyTotals;
+    try {
+      let query = supabase
+        .from("daily_totals")
+        .select("*")
+        .eq("group_id", groupId);
+      if (dates && dates.length > 0) {
+        query = query.in("date", dates);
       }
+      const { data, error } = await query;
+      if (!error && data) {
+        const cached = getLocalTotals(groupId);
+        for (const item of data) {
+          const total = item as DailyTotals;
+          map[total.date] = total;
+          cached[total.date] = total;
+        }
+        setLocalTotals(groupId, cached);
+        return map;
+      }
+    } catch {}
+  }
+
+  const local = getLocalTotals(groupId);
+  if (dates && dates.length > 0) {
+    for (const d of dates) {
+      if (local[d]) map[d] = local[d];
     }
   } else {
-    const local = getLocalTotals();
-    if (dates && dates.length > 0) {
-      for (const d of dates) {
-        if (local[d]) map[d] = local[d];
-      }
-    } else {
-      map = { ...local };
-    }
+    map = { ...local };
   }
 
   // NOTE: Shared values in Supabase are the single source of truth for all devices.
@@ -257,6 +376,7 @@ export async function fetchDailyTotals(dates?: string[]): Promise<Record<string,
 }
 
 export async function saveAttendance(
+  groupId: string,
   date: string,
   members: Member[],
   attendanceState: Record<string, boolean>,
@@ -267,61 +387,38 @@ export async function saveAttendance(
     total_cost?: number;
   }
 ): Promise<void> {
+  if (!groupId) return;
   const customCost =
     fuelParams?.total_cost !== undefined ? fuelParams.total_cost : DEFAULT_FUEL_COST;
   const split = calculateDaySplit(date, members, attendanceState, customCost);
 
   if (fuelParams) {
-    saveDailyFuelParams(date, {
+    saveDailyFuelParams(groupId, date, {
       distance_km: fuelParams.distance_km,
       mileage_kmpl: fuelParams.mileage_kmpl,
       petrol_price: fuelParams.petrol_price,
     });
   }
 
-  if (isSupabaseConfigured() && supabase) {
-    const rows = Object.entries(split.attendanceMap).map(([memberId, info]) => ({
-      date,
-      member_id: memberId,
-      is_present: info.is_present,
-      cost_share: info.cost_share,
-    }));
-
-    const { error: attendanceError } = await supabase
-      .from("daily_attendance")
-      .upsert(rows, {
-        onConflict: "date,member_id",
-      });
-    if (attendanceError) console.error("Failed to sync attendance:", attendanceError.message);
-
-    // Persist fuel inputs too, so every device loads the same values.
-    const { error: totalsError } = await supabase.from("daily_totals").upsert({
-      date,
-      total_cost: split.total_cost,
-      present_count: split.present_count,
-      is_holiday: split.is_holiday,
-      distance_km: fuelParams?.distance_km ?? 0,
-      mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
-      petrol_price: fuelParams?.petrol_price ?? 0,
-    });
-    if (totalsError) console.error("Failed to sync day totals:", totalsError.message);
-    return;
-  }
-
-  const existingAttendance = getLocalAttendance().filter((a) => a.date !== date);
+  // Always update per-group localStorage cache so offline fallback stays current.
+  const existingAttendance = getLocalAttendance(groupId).filter(
+    (a) => a.date !== date
+  );
   for (const [memberId, info] of Object.entries(split.attendanceMap)) {
     existingAttendance.push({
-      id: `att-${date}-${memberId}`,
+      id: `att-${groupId}-${date}-${memberId}`,
+      group_id: groupId,
       date,
       member_id: memberId,
       is_present: info.is_present,
       cost_share: info.cost_share,
     });
   }
-  localStorage.setItem(LOCAL_STORAGE_ATTENDANCE_KEY, JSON.stringify(existingAttendance));
+  setLocalAttendance(groupId, existingAttendance);
 
-  const totals = getLocalTotals();
+  const totals = getLocalTotals(groupId);
   totals[date] = {
+    group_id: groupId,
     date,
     total_cost: split.total_cost,
     present_count: split.present_count,
@@ -330,53 +427,141 @@ export async function saveAttendance(
     mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
     petrol_price: fuelParams?.petrol_price ?? 0,
   };
-  localStorage.setItem(LOCAL_STORAGE_TOTALS_KEY, JSON.stringify(totals));
-  broadcastLocalUpdate();
+  setLocalTotals(groupId, totals);
+
+  if (isSupabaseConfigured() && supabase) {
+    try {
+      const rows = Object.entries(split.attendanceMap).map(([memberId, info]) => ({
+        group_id: groupId,
+        date,
+        member_id: memberId,
+        is_present: info.is_present,
+        cost_share: info.cost_share,
+      }));
+
+      const { error: attendanceError } = await supabase
+        .from("daily_attendance")
+        .upsert(rows, {
+          onConflict: "group_id,date,member_id",
+        });
+      if (attendanceError) {
+        console.error("Failed to sync attendance:", attendanceError.message);
+      }
+
+      // Persist fuel inputs too, so every device loads the same values.
+      const { error: totalsError } = await supabase.from("daily_totals").upsert(
+        {
+          group_id: groupId,
+          date,
+          total_cost: split.total_cost,
+          present_count: split.present_count,
+          is_holiday: split.is_holiday,
+          distance_km: fuelParams?.distance_km ?? 0,
+          mileage_kmpl: fuelParams?.mileage_kmpl ?? 0,
+          petrol_price: fuelParams?.petrol_price ?? 0,
+        },
+        {
+          onConflict: "group_id,date",
+        }
+      );
+      if (totalsError) {
+        console.error("Failed to sync day totals:", totalsError.message);
+      }
+      return;
+    } catch {}
+  }
+
+  broadcastLocalUpdate(groupId);
 }
 
-export async function addMember(name: string, isCarOwner: boolean = false): Promise<Member> {
-  const currentMembers = await fetchMembers();
+export async function addMember(
+  groupId: string,
+  name: string,
+  isCarOwner: boolean = false,
+  userId: string | null = null
+): Promise<Member> {
+  const currentMembers = await fetchMembers(groupId);
   const effectiveIsOwner = isCarOwner || currentMembers.length === 0;
 
   const newMember: Member = {
-    id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `mem-${Date.now()}`,
+    id:
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `mem-${Date.now()}`,
+    group_id: groupId,
+    user_id: userId,
     name,
     is_car_owner: effectiveIsOwner,
     is_active: true,
   };
 
-  if (isSupabaseConfigured() && supabase) {
+  if (isSupabaseConfigured() && supabase && groupId) {
     if (effectiveIsOwner) {
-      await supabase.from("members").update({ is_car_owner: false }).neq("id", "placeholder");
+      await supabase
+        .from("members")
+        .update({ is_car_owner: false })
+        .eq("group_id", groupId);
     }
-    const { data, error } = await supabase.from("members").insert([newMember]).select().single();
-    if (!error && data) {
-      return data as Member;
+    const { data, error } = await supabase
+      .from("members")
+      .insert([newMember])
+      .select()
+      .single();
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (data) {
+      const created = data as Member;
+      const cached = getLocalMembers(groupId);
+      if (effectiveIsOwner) {
+        cached.forEach((m) => {
+          m.is_car_owner = false;
+        });
+      }
+      cached.push(created);
+      setLocalMembers(groupId, cached);
+      return created;
     }
   }
 
-  const members = getLocalMembers();
+  const members = getLocalMembers(groupId);
   if (effectiveIsOwner) {
     members.forEach((m) => {
       m.is_car_owner = false;
     });
   }
   members.push(newMember);
-  localStorage.setItem(LOCAL_STORAGE_MEMBERS_KEY, JSON.stringify(members));
-  broadcastLocalUpdate();
+  setLocalMembers(groupId, members);
+  broadcastLocalUpdate(groupId);
   return newMember;
 }
 
-export async function updateMember(id: string, updates: Partial<Member>): Promise<void> {
+export async function updateMember(
+  groupId: string,
+  id: string,
+  updates: Partial<Member>
+): Promise<void> {
+  if (!groupId) return;
+
   if (isSupabaseConfigured() && supabase) {
     if (updates.is_car_owner) {
-      await supabase.from("members").update({ is_car_owner: false }).neq("id", id);
+      await supabase
+        .from("members")
+        .update({ is_car_owner: false })
+        .eq("group_id", groupId)
+        .neq("id", id);
     }
-    await supabase.from("members").update(updates).eq("id", id);
-    return;
+    const { error } = await supabase
+      .from("members")
+      .update(updates)
+      .eq("group_id", groupId)
+      .eq("id", id);
+    if (error) {
+      throw new Error(error.message);
+    }
   }
 
-  const members = getLocalMembers();
+  const members = getLocalMembers(groupId);
   const index = members.findIndex((m) => m.id === id);
   if (index !== -1) {
     if (updates.is_car_owner) {
@@ -385,33 +570,94 @@ export async function updateMember(id: string, updates: Partial<Member>): Promis
       });
     }
     members[index] = { ...members[index], ...updates };
-    localStorage.setItem(LOCAL_STORAGE_MEMBERS_KEY, JSON.stringify(members));
-    broadcastLocalUpdate();
+    setLocalMembers(groupId, members);
+    if (!isSupabaseConfigured()) {
+      broadcastLocalUpdate(groupId);
+    }
   }
 }
 
-export async function setMemberActiveStatus(id: string, isActive: boolean): Promise<void> {
-  await updateMember(id, { is_active: isActive });
+export async function setMemberActiveStatus(
+  groupId: string,
+  id: string,
+  isActive: boolean
+): Promise<void> {
+  await updateMember(groupId, id, { is_active: isActive });
 }
 
-export function subscribeToRealtimeUpdates(callback: () => void): () => void {
+export async function claimMember(
+  groupId: string,
+  memberId: string,
+  userId: string
+): Promise<Member | null> {
+  if (!groupId || !memberId || !userId) return null;
+
+  if (isSupabaseConfigured() && supabase) {
+    const { data, error } = await supabase.rpc("claim_member", {
+      p_member_id: memberId,
+    });
+    if (error) {
+      throw new Error(error.message);
+    }
+    const claimed = data as Member;
+    const members = getLocalMembers(groupId);
+    const idx = members.findIndex((m) => m.id === memberId);
+    if (idx !== -1) {
+      members[idx] = { ...members[idx], user_id: userId };
+      setLocalMembers(groupId, members);
+    }
+    return claimed;
+  }
+
+  const members = getLocalMembers(groupId);
+  const idx = members.findIndex((m) => m.id === memberId);
+  if (idx !== -1) {
+    members[idx] = { ...members[idx], user_id: userId };
+    setLocalMembers(groupId, members);
+    broadcastLocalUpdate(groupId);
+    return members[idx];
+  }
+  return null;
+}
+
+export function subscribeToRealtimeUpdates(
+  groupId: string,
+  callback: () => void
+): () => void {
+  if (!groupId) return () => {};
+
   const client = supabase;
   if (isSupabaseConfigured() && client) {
     const channel = client
-      .channel("fuelfair_realtime_sync")
+      .channel(`fuelfair_realtime_sync_${groupId}`)
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "members" },
+        {
+          event: "*",
+          schema: "public",
+          table: "members",
+          filter: `group_id=eq.${groupId}`,
+        },
         () => callback()
       )
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "daily_attendance" },
+        {
+          event: "*",
+          schema: "public",
+          table: "daily_attendance",
+          filter: `group_id=eq.${groupId}`,
+        },
         () => callback()
       )
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "daily_totals" },
+        {
+          event: "*",
+          schema: "public",
+          table: "daily_totals",
+          filter: `group_id=eq.${groupId}`,
+        },
         () => callback()
       )
       .subscribe();
@@ -425,7 +671,11 @@ export function subscribeToRealtimeUpdates(callback: () => void): () => void {
   let bc: BroadcastChannel | null = null;
   try {
     bc = new BroadcastChannel("fuelfair_sync");
-    bc.onmessage = () => callback();
+    bc.onmessage = (event) => {
+      if (!event.data?.groupId || event.data.groupId === groupId) {
+        callback();
+      }
+    };
   } catch {}
 
   window.addEventListener("fuelfair_local_update", handleLocal);

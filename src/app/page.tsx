@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import { Navigation } from "../components/Navigation";
 import { PWAInstaller } from "../components/PWAInstaller";
+import { useGroup } from "../components/GroupProvider";
 import {
   fetchMembers,
   fetchAttendanceForDate,
@@ -46,6 +47,7 @@ import {
 } from "lucide-react";
 
 export default function HomePage() {
+  const { activeGroupId, loading: groupLoading } = useGroup();
   const [todayString] = useState<string>(getTodayDateString());
   const [selectedDate, setSelectedDate] = useState<string>(getEffectiveWorkingDate());
   const [members, setMembers] = useState<Member[]>([]);
@@ -62,15 +64,15 @@ export default function HomePage() {
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  const loadData = useCallback(async (dateToLoad: string) => {
+  const loadData = useCallback(async (groupId: string, dateToLoad: string) => {
     try {
       const monday = getMondayOfWeek(dateToLoad);
       const currentWeekDays = getWeekDays(monday);
 
       const [membersList, dateAttendance, totalsMap] = await Promise.all([
-        fetchMembers(),
-        fetchAttendanceForDate(dateToLoad),
-        fetchDailyTotals(currentWeekDays),
+        fetchMembers(groupId),
+        fetchAttendanceForDate(groupId, dateToLoad),
+        fetchDailyTotals(groupId, currentWeekDays),
       ]);
 
       const activeMembers = membersList.filter((m) => m.is_active);
@@ -94,7 +96,7 @@ export default function HomePage() {
       // Fuel inputs: the shared DB record (visible to every device) wins.
       // A device-local cache is only a fallback for rows not yet synced.
       // Unentered values are 0 and render as empty inputs (placeholder "0").
-      const localFuel = getDailyFuelParams(dateToLoad);
+      const localFuel = getDailyFuelParams(groupId, dateToLoad);
       const dbTotal = totalsMap[dateToLoad];
       const dVal = Number(dbTotal?.distance_km ?? localFuel?.distance_km ?? 0);
       const mVal = Number(dbTotal?.mileage_kmpl ?? localFuel?.mileage_kmpl ?? 0);
@@ -109,16 +111,19 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    if (!activeGroupId) return;
     const timer = setTimeout(() => {
-      void loadData(selectedDate);
+      setLoading(true);
+      void loadData(activeGroupId, selectedDate);
     }, 0);
     return () => clearTimeout(timer);
-  }, [selectedDate, loadData]);
+  }, [activeGroupId, selectedDate, loadData]);
 
   useEffect(() => {
-    const unsubscribe = subscribeToRealtimeUpdates(() => {
-      fetchMembers().then((list) => setMembers(list));
-      fetchAttendanceForDate(selectedDate).then((records) => {
+    if (!activeGroupId) return;
+    const unsubscribe = subscribeToRealtimeUpdates(activeGroupId, () => {
+      fetchMembers(activeGroupId).then((list) => setMembers(list));
+      fetchAttendanceForDate(activeGroupId, selectedDate).then((records) => {
         if (records.length > 0) {
           const map: Record<string, boolean> = {};
           for (const r of records) map[r.member_id] = r.is_present;
@@ -126,14 +131,14 @@ export default function HomePage() {
         }
       });
       const monday = getMondayOfWeek(selectedDate);
-      fetchDailyTotals(getWeekDays(monday)).then((t) => setWeekTotals(t));
+      fetchDailyTotals(activeGroupId, getWeekDays(monday)).then((t) => setWeekTotals(t));
     });
 
     return () => {
       unsubscribe();
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
-  }, [selectedDate]);
+  }, [activeGroupId, selectedDate]);
 
   const activeMembers = members.filter((m) => m.is_active);
   const isSelectedPast = isDateLocked(selectedDate, todayString);
@@ -156,7 +161,7 @@ export default function HomePage() {
   const litresNeeded = mileageNum > 0 ? (distanceNum / mileageNum).toFixed(2) : "0.00";
 
   const handleToggleMember = async (memberId: string) => {
-    if (isLocked) return;
+    if (isLocked || !activeGroupId) return;
     const nextAttendance = {
       ...attendance,
       [memberId]: !attendance[memberId],
@@ -165,13 +170,13 @@ export default function HomePage() {
 
     setSaving(true);
     try {
-      await saveAttendance(selectedDate, activeMembers, nextAttendance, {
+      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
         distance_km: distanceNum,
         mileage_kmpl: mileageNum,
         petrol_price: priceNum,
         total_cost: totalCalculatedFuelCost,
       });
-      const totals = await fetchDailyTotals([selectedDate]);
+      const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
     } finally {
       setSaving(false);
@@ -179,7 +184,7 @@ export default function HomePage() {
   };
 
   const handleToggleHoliday = async () => {
-    if (isLocked) return;
+    if (isLocked || !activeGroupId) return;
     const willBeHoliday = !isHoliday;
     const nextAttendance: Record<string, boolean> = {};
     for (const m of activeMembers) {
@@ -189,13 +194,13 @@ export default function HomePage() {
 
     setSaving(true);
     try {
-      await saveAttendance(selectedDate, activeMembers, nextAttendance, {
+      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
         distance_km: distanceNum,
         mileage_kmpl: mileageNum,
         petrol_price: priceNum,
         total_cost: willBeHoliday ? 0 : totalCalculatedFuelCost,
       });
-      const totals = await fetchDailyTotals([selectedDate]);
+      const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
     } finally {
       setSaving(false);
@@ -203,7 +208,7 @@ export default function HomePage() {
   };
 
   const handleMarkAll = async (present: boolean) => {
-    if (isLocked) return;
+    if (isLocked || !activeGroupId) return;
     const nextAttendance: Record<string, boolean> = {};
     for (const m of activeMembers) {
       nextAttendance[m.id] = present;
@@ -212,13 +217,13 @@ export default function HomePage() {
 
     setSaving(true);
     try {
-      await saveAttendance(selectedDate, activeMembers, nextAttendance, {
+      await saveAttendance(activeGroupId, selectedDate, activeMembers, nextAttendance, {
         distance_km: distanceNum,
         mileage_kmpl: mileageNum,
         petrol_price: priceNum,
         total_cost: present ? totalCalculatedFuelCost : 0,
       });
-      const totals = await fetchDailyTotals([selectedDate]);
+      const totals = await fetchDailyTotals(activeGroupId, [selectedDate]);
       setWeekTotals((prev) => ({ ...prev, ...totals }));
     } finally {
       setSaving(false);
@@ -229,7 +234,7 @@ export default function HomePage() {
     field: "distance" | "mileage" | "price",
     valueStr: string
   ) => {
-    if (isLocked) return;
+    if (isLocked || !activeGroupId) return;
 
     const newDist = field === "distance" ? valueStr : distanceStr;
     const newMile = field === "mileage" ? valueStr : mileageStr;
@@ -243,7 +248,7 @@ export default function HomePage() {
     const m = parseFloat(newMile) || 0;
     const p = parseFloat(newPrice) || 0;
 
-    saveDailyFuelParams(selectedDate, {
+    saveDailyFuelParams(activeGroupId, selectedDate, {
       distance_km: d,
       mileage_kmpl: m,
       petrol_price: p,
@@ -264,10 +269,11 @@ export default function HomePage() {
     }));
 
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    const groupIdSnapshot = activeGroupId;
     saveTimeoutRef.current = setTimeout(async () => {
       setSaving(true);
       try {
-        await saveAttendance(selectedDate, activeMembers, attendance, {
+        await saveAttendance(groupIdSnapshot, selectedDate, activeMembers, attendance, {
           distance_km: d,
           mileage_kmpl: m,
           petrol_price: p,
@@ -285,11 +291,11 @@ export default function HomePage() {
   // Persist any debounced fuel-input edit right away, e.g. before switching
   // days/weeks or when the tab is closed, so no entry is ever lost.
   const flushPendingSave = async () => {
-    if (!saveTimeoutRef.current) return;
+    if (!saveTimeoutRef.current || !activeGroupId) return;
     clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = null;
     try {
-      await saveAttendance(selectedDate, activeMembers, attendance, {
+      await saveAttendance(activeGroupId, selectedDate, activeMembers, attendance, {
         distance_km: distanceNum,
         mileage_kmpl: mileageNum,
         petrol_price: priceNum,
@@ -642,7 +648,7 @@ export default function HomePage() {
               )}
             </div>
 
-            {loading ? (
+            {loading || groupLoading || !activeGroupId ? (
               <div className="p-8 rounded-2xl border border-[var(--border-dim)] bg-[var(--bg-surface)] text-center text-xs text-[var(--text-dim)]">
                 Loading members and attendance...
               </div>

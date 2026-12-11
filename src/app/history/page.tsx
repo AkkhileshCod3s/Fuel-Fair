@@ -2,12 +2,13 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { Navigation } from "../../components/Navigation";
+import { useGroup } from "../../components/GroupProvider";
 import {
   fetchMembers,
   fetchAttendanceForRange,
   fetchDailyTotals,
   subscribeToRealtimeUpdates,
-  getWeekPaidStatus,
+  fetchWeekPaidStatus,
 } from "../../lib/store";
 import {
   getTodayDateString,
@@ -33,12 +34,13 @@ interface PastWeekItem {
 }
 
 export default function HistoryPage() {
+  const { activeGroupId, loading: groupLoading } = useGroup();
   const currentMonday = getMondayOfWeek(getTodayDateString());
   const [pastWeeks, setPastWeeks] = useState<PastWeekItem[]>([]);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<boolean>(true);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (groupId: string) => {
     try {
       const pastMondays: string[] = [];
       for (let i = 1; i <= 12; i++) {
@@ -52,11 +54,12 @@ export default function HistoryPage() {
       const latest = latestDays[latestDays.length - 1];
 
       const [membersList, allAttendances, allTotals] = await Promise.all([
-        fetchMembers(),
-        fetchAttendanceForRange(earliest, latest),
-        fetchDailyTotals(),
+        fetchMembers(groupId),
+        fetchAttendanceForRange(groupId, earliest, latest),
+        fetchDailyTotals(groupId),
       ]);
 
+      const candidateMondays: string[] = [];
       const items: PastWeekItem[] = [];
       for (const mon of pastMondays) {
         const agg = aggregateWeekAttendance(mon, membersList, allAttendances, allTotals);
@@ -64,12 +67,20 @@ export default function HistoryPage() {
         const hasTotals = agg.days.some((d) => allTotals[d]);
 
         if (hasAttendance || hasTotals || agg.grandTotal > 0) {
+          candidateMondays.push(mon);
           items.push({
             summary: agg,
-            paidStatus: getWeekPaidStatus(mon),
+            paidStatus: {},
           });
         }
       }
+
+      const paidResults = await Promise.all(
+        candidateMondays.map((mon) => fetchWeekPaidStatus(groupId, mon))
+      );
+      items.forEach((item, idx) => {
+        item.paidStatus = paidResults[idx] ?? {};
+      });
 
       setPastWeeks(items);
     } catch {
@@ -79,19 +90,21 @@ export default function HistoryPage() {
   }, [currentMonday]);
 
   useEffect(() => {
+    if (!activeGroupId) return;
     const timer = setTimeout(() => {
-      void loadData();
+      setLoading(true);
+      void loadData(activeGroupId);
     }, 0);
 
-    const unsubscribe = subscribeToRealtimeUpdates(() => {
-      void loadData();
+    const unsubscribe = subscribeToRealtimeUpdates(activeGroupId, () => {
+      void loadData(activeGroupId);
     });
 
     return () => {
       clearTimeout(timer);
       unsubscribe();
     };
-  }, [loadData]);
+  }, [activeGroupId, loadData]);
 
   const toggleWeek = (weekStart: string) => {
     setExpandedWeeks((prev) => ({
@@ -125,7 +138,7 @@ export default function HistoryPage() {
           </span>
         </div>
 
-        {loading ? (
+        {loading || groupLoading || !activeGroupId ? (
           <div className="p-8 rounded-2xl border border-[var(--border-dim)] bg-[var(--bg-surface)] text-center text-xs text-[var(--text-dim)]">
             Loading archived weeks...
           </div>
